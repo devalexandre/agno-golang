@@ -444,8 +444,13 @@ func (w *WatsonX) run(ctx context.Context, messages []models.Message, options []
 			assistant.Content = content
 		}
 		msgs = append(msgs, assistant)
-		for _, tc := range toolCalls {
-			out, errStr := execute(byName, tc)
+		type answer struct{ out, errStr string }
+		answers := toolkit.RunCalls(len(toolCalls), call.ParallelToolCalls, func(i int) answer {
+			out, errStr := execute(byName, toolCalls[i])
+			return answer{out, errStr}
+		})
+		for i, tc := range toolCalls {
+			out, errStr := answers[i].out, answers[i].errStr
 			results = append(results, models.ToolResult{ToolName: tc.Function.Name, ToolInput: tc.Function.Arguments, Result: out, Error: errStr})
 			msgs = append(msgs, chatMessage{Role: "tool", Content: out, ToolCallID: tc.ID})
 		}
@@ -462,7 +467,7 @@ func execute(byName map[string]toolkit.Tool, tc tools.ToolCall) (string, string)
 	if strings.TrimSpace(args) == "" {
 		args = "{}"
 	}
-	res, err := tk.Execute(tc.Function.Name, json.RawMessage(args))
+	res, err := toolkit.SafeExecute(tk, tc.Function.Name, json.RawMessage(args))
 	if err != nil {
 		return fmt.Sprintf("Error executing tool: %v", err), err.Error()
 	}

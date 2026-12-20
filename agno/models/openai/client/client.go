@@ -7,7 +7,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/devalexandre/agno-golang/agno/models"
 	"github.com/devalexandre/agno-golang/agno/tools"
@@ -521,8 +520,8 @@ func (c *Client) processToolCalls(ctx context.Context, originalMessages []models
 	})
 
 	toolCalls := resp.Choices[0].Message.ToolCalls
-	execParallel := false
-	if v, ok := callOptions.RequestParams["parallel_tool_calls"].(bool); ok && v && len(toolCalls) > 1 {
+	execParallel := callOptions.ParallelToolCalls
+	if v, ok := callOptions.RequestParams["parallel_tool_calls"].(bool); ok && v {
 		execParallel = true
 	}
 
@@ -536,7 +535,7 @@ func (c *Client) processToolCalls(ctx context.Context, originalMessages []models
 
 		var toolResponse, toolError string
 		if tool, ok := maptools[tc.Function.Name]; ok {
-			resTool, err := tool.Execute(tc.Function.Name, []byte(tc.Function.Arguments))
+			resTool, err := toolkit.SafeExecute(tool, tc.Function.Name, []byte(tc.Function.Arguments))
 			if err != nil {
 				toolResponse = fmt.Sprintf("Error executing tool: %v", err)
 				toolError = err.Error()
@@ -569,21 +568,10 @@ func (c *Client) processToolCalls(ctx context.Context, originalMessages []models
 		}
 	}
 
-	if execParallel {
-		var wg sync.WaitGroup
-		wg.Add(len(toolCalls))
-		for i, tc := range toolCalls {
-			go func(i int, tc tools.ToolCall) {
-				defer wg.Done()
-				execOne(i, tc)
-			}(i, tc)
-		}
-		wg.Wait()
-	} else {
-		for i, tc := range toolCalls {
-			execOne(i, tc)
-		}
-	}
+	toolkit.RunCalls(len(toolCalls), execParallel, func(i int) struct{} {
+		execOne(i, toolCalls[i])
+		return struct{}{}
+	})
 
 	// Add tool responses (preserve order)
 	for i, tc := range toolCalls {
@@ -615,7 +603,7 @@ func (c *Client) processToolCalls(ctx context.Context, originalMessages []models
 		newOptions = append(newOptions, models.WithRequestParams(callOptions.RequestParams))
 	}
 	if len(callOptions.ToolCall) > 0 {
-		newOptions = append(newOptions, models.WithTools(callOptions.ToolCall))
+		newOptions = append(newOptions, models.WithTools(callOptions.ToolCall), models.WithParallelToolCalls(callOptions.ParallelToolCalls))
 	}
 	// Preserve streaming function for the follow-up request
 	if callOptions.StreamingFunc != nil {
@@ -659,6 +647,10 @@ func toRequestOptions(opts models.ClientOptions) []option.RequestOption {
 
 	if opts.BaseURL != "" {
 		reqOpts = append(reqOpts, option.WithBaseURL(opts.BaseURL))
+	}
+
+	if opts.HTTPClient != nil {
+		reqOpts = append(reqOpts, option.WithHTTPClient(opts.HTTPClient))
 	}
 
 	// Default headers (e.g. Azure "api-key") applied to every request.

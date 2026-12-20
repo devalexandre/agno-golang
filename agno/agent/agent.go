@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"log"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/devalexandre/agno-golang/agno/approval"
@@ -32,22 +34,26 @@ import (
 )
 
 type AgentConfig struct {
-	Context        context.Context
-	Model          models.AgnoModelInterface
-	ModelOptions   []models.Option // Extra options passed to Model.Invoke/InvokeStream
-	Name           string
-	Role           string
-	Description    string
-	Goal           string
-	Instructions   string
-	ContextData    map[string]interface{}
-	ExpectedOutput string
-	Tools          []toolkit.Tool
-	Stream         bool
-	Markdown       bool
-	ShowToolsCall  bool
-	ShowSkillCall  bool
-	Debug          bool
+	Context      context.Context
+	Model        models.AgnoModelInterface
+	ModelOptions []models.Option // Extra options passed to Model.Invoke/InvokeStream
+	// ParallelToolCalls runs the tool calls the model makes in one turn at the
+	// same time, each in its own goroutine. The tools must be safe for
+	// concurrent use. See models.WithParallelToolCalls.
+	ParallelToolCalls bool
+	Name              string
+	Role              string
+	Description       string
+	Goal              string
+	Instructions      string
+	ContextData       map[string]interface{}
+	ExpectedOutput    string
+	Tools             []toolkit.Tool
+	Stream            bool
+	Markdown          bool
+	ShowToolsCall     bool
+	ShowSkillCall     bool
+	Debug             bool
 	//--- ChainTool Configuration ---
 	// Enable ChainTool mode: Agent calls 1 tool, result propagates through all others
 	EnableChainTool bool
@@ -450,7 +456,7 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 	agent := &Agent{
 		ctx:                   config.Context,
 		model:                 config.Model,
-		modelOptions:          config.ModelOptions,
+		modelOptions:          withParallelTools(config.ModelOptions, config.ParallelToolCalls),
 		name:                  config.Name,
 		role:                  config.Role,
 		description:           config.Description,
@@ -1231,57 +1237,7 @@ func (a *Agent) parseOutputWithSchema(response string) (interface{}, error) {
 		fmt.Printf("===========================\n\n")
 	}
 
-	// Get schema type
-	schemaType := reflect.TypeOf(a.outputSchema)
-	isPointer := schemaType.Kind() == reflect.Ptr
-
-	if isPointer {
-		schemaType = schemaType.Elem()
-	}
-
-	// Handle slice types differently
-	if schemaType.Kind() == reflect.Slice {
-		var result interface{}
-
-		if isPointer {
-			// If outputSchema is a pointer, unmarshal directly into it
-			if err := json.Unmarshal([]byte(cleaned), a.outputSchema); err != nil {
-				preview := truncateString(cleaned, 500)
-				return nil, fmt.Errorf("failed to parse response into output schema (slice): %w\nResponse preview: %s", err, preview)
-			}
-			result = a.outputSchema
-		} else {
-			// For slices without pointer, create a new slice
-			result = reflect.New(schemaType).Interface()
-			if err := json.Unmarshal([]byte(cleaned), result); err != nil {
-				preview := truncateString(cleaned, 500)
-				return nil, fmt.Errorf("failed to parse response into output schema (slice): %w\nResponse preview: %s", err, preview)
-			}
-		}
-
-		return result, nil
-	}
-
-	// For structs
-	var result interface{}
-
-	if isPointer {
-		// If outputSchema is a pointer, unmarshal directly into it
-		if err := json.Unmarshal([]byte(cleaned), a.outputSchema); err != nil {
-			preview := truncateString(cleaned, 500)
-			return nil, fmt.Errorf("failed to parse response into output schema: %w\nResponse preview: %s", err, preview)
-		}
-		result = a.outputSchema
-	} else {
-		// For structs without pointer, create a new instance
-		result = reflect.New(schemaType).Interface()
-		if err := json.Unmarshal([]byte(cleaned), result); err != nil {
-			preview := truncateString(cleaned, 500)
-			return nil, fmt.Errorf("failed to parse response into output schema: %w\nResponse preview: %s", err, preview)
-		}
-	}
-
-	return result, nil
+	return a.decodeOutput([]byte(cleaned), "failed to parse response into output schema")
 }
 
 // ApplyOutputFormatting applies output formatting using OutputModel if configured
@@ -1448,53 +1404,7 @@ CRITICAL RULES:
 
 // unmarshalIntoSchema unmarshals JSON string into the output schema struct
 func (a *Agent) unmarshalIntoSchema(jsonStr string) (interface{}, error) {
-	// Get schema type
-	schemaType := reflect.TypeOf(a.outputSchema)
-	isPointer := schemaType.Kind() == reflect.Ptr
-
-	if isPointer {
-		schemaType = schemaType.Elem()
-	}
-
-	// Handle slice types
-	if schemaType.Kind() == reflect.Slice {
-		var result interface{}
-
-		if isPointer {
-			if err := json.Unmarshal([]byte(jsonStr), a.outputSchema); err != nil {
-				preview := truncateString(jsonStr, 500)
-				return nil, fmt.Errorf("failed to parse output model response (slice): %w\nResponse preview: %s", err, preview)
-			}
-			result = a.outputSchema
-		} else {
-			result = reflect.New(schemaType).Interface()
-			if err := json.Unmarshal([]byte(jsonStr), result); err != nil {
-				preview := truncateString(jsonStr, 500)
-				return nil, fmt.Errorf("failed to parse output model response (slice): %w\nResponse preview: %s", err, preview)
-			}
-		}
-
-		return result, nil
-	}
-
-	// Handle struct types
-	var result interface{}
-
-	if isPointer {
-		if err := json.Unmarshal([]byte(jsonStr), a.outputSchema); err != nil {
-			preview := truncateString(jsonStr, 500)
-			return nil, fmt.Errorf("failed to parse output model response: %w\nResponse preview: %s", err, preview)
-		}
-		result = a.outputSchema
-	} else {
-		result = reflect.New(schemaType).Interface()
-		if err := json.Unmarshal([]byte(jsonStr), result); err != nil {
-			preview := truncateString(jsonStr, 500)
-			return nil, fmt.Errorf("failed to parse output model response: %w\nResponse preview: %s", err, preview)
-		}
-	}
-
-	return result, nil
+	return a.decodeOutput([]byte(jsonStr), "failed to parse output model response")
 }
 
 // RunWithOptions is equivalent to Run.
@@ -3174,4 +3084,39 @@ func (a *Agent) GetToolByName(name string) toolkit.Tool {
 	}
 
 	return nil
+}
+
+// withParallelTools adds the option that runs tool calls at the same time.
+func withParallelTools(opts []models.Option, parallel bool) []models.Option {
+	if !parallel {
+		return opts
+	}
+	return append(slices.Clip(opts), models.WithParallelToolCalls(true))
+}
+
+// sharedOutputMu guards the OutputSchema pointer that runs fill for callers
+// reading it.
+var sharedOutputMu sync.Mutex
+
+// decodeOutput decodes the structured answer into a new value of the
+// OutputSchema type, so each run has its own: RunResponse.Output points to it
+// and concurrent runs do not write over each other. When OutputSchema is a
+// pointer it is also given the value, for the callers that read it after Run;
+// with concurrent runs it holds the last one, read RunResponse.Output instead.
+func (a *Agent) decodeOutput(data []byte, failure string) (interface{}, error) {
+	schemaType := reflect.TypeOf(a.outputSchema)
+	shared := schemaType.Kind() == reflect.Ptr
+	if shared {
+		schemaType = schemaType.Elem()
+	}
+	result := reflect.New(schemaType)
+	if err := json.Unmarshal(data, result.Interface()); err != nil {
+		return nil, fmt.Errorf("%s: %w\nResponse preview: %s", failure, err, truncateString(string(data), 500))
+	}
+	if shared {
+		sharedOutputMu.Lock()
+		reflect.ValueOf(a.outputSchema).Elem().Set(result.Elem())
+		sharedOutputMu.Unlock()
+	}
+	return result.Interface(), nil
 }

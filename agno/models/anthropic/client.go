@@ -50,6 +50,9 @@ func NewClient(options ...models.OptionClient) (*Client, error) {
 	if opts.BaseURL != "" {
 		reqOpts = append(reqOpts, option.WithBaseURL(opts.BaseURL))
 	}
+	if opts.HTTPClient != nil {
+		reqOpts = append(reqOpts, option.WithHTTPClient(opts.HTTPClient))
+	}
 
 	return &Client{
 		model:     opts.ID,
@@ -174,22 +177,25 @@ func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Mes
 	for resp.StopReason == sdk.StopReasonToolUse {
 		params.Messages = append(params.Messages, resp.ToParam())
 
-		var toolResults []sdk.ContentBlockParamUnion
+		var calls []sdk.ContentBlockUnion
 		for _, block := range resp.Content {
-			if block.Type != "tool_use" {
-				continue
+			if block.Type == "tool_use" {
+				calls = append(calls, block)
 			}
-
+		}
+		toolResults := toolkit.RunCalls(len(calls), callOptions.ParallelToolCalls, func(i int) sdk.ContentBlockParamUnion {
+			block := calls[i]
 			tool, ok := maptools[block.Name]
 			if !ok {
-				return nil, fmt.Errorf("tool %q not found", block.Name)
+				// The model reads the error and can pick another tool.
+				return sdk.NewToolResultBlock(block.ID, fmt.Sprintf("tool %q not found", block.Name), true)
 			}
 
 			if showToolsCall != nil && showToolsCall.(bool) {
 				utils.ToolCallPanel(fmt.Sprintf("🚀 Running tool %s with args: %s", block.Name, string(block.Input)))
 			}
 
-			result, execErr := tool.Execute(block.Name, block.Input)
+			result, execErr := toolkit.SafeExecute(tool, block.Name, block.Input)
 			content := fmt.Sprintf("%v", result)
 			isErr := false
 			if execErr != nil {
@@ -200,9 +206,8 @@ func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Mes
 			if showToolsCall != nil && showToolsCall.(bool) {
 				utils.ToolCallPanel(fmt.Sprintf("✅ Tool %s finished", block.Name))
 			}
-
-			toolResults = append(toolResults, sdk.NewToolResultBlock(block.ID, content, isErr))
-		}
+			return sdk.NewToolResultBlock(block.ID, content, isErr)
+		})
 
 		params.Messages = append(params.Messages, sdk.NewUserMessage(toolResults...))
 

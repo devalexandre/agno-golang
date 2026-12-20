@@ -47,13 +47,17 @@ func NewOllamaChat(options ...models.OptionClient) (models.AgnoModelInterface, e
 
 	// Create HTTP client with custom transport for authorization
 	httpClient := http.DefaultClient
+	if opts.HTTPClient != nil {
+		httpClient = opts.HTTPClient
+	}
 	if opts.APIKey != "" {
-		httpClient = &http.Client{
-			Transport: &authTransport{
-				transport: http.DefaultTransport,
-				apiKey:    opts.APIKey,
-			},
+		base := httpClient.Transport
+		if base == nil {
+			base = http.DefaultTransport
 		}
+		withKey := *httpClient
+		withKey.Transport = &authTransport{transport: base, apiKey: opts.APIKey}
+		httpClient = &withKey
 	}
 
 	cli := client.NewClient(opts.ID, opts.BaseURL, httpClient)

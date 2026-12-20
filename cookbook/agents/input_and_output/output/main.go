@@ -56,9 +56,10 @@ func main() {
 		log.Fatalf("Agent run failed: %v", err)
 	}
 
-	// Two ways to access the result:
+	// Three ways to access the result:
 
-	// 1. Use the original pointer (movieScript is already filled!)
+	// 1. Use the original pointer (movieScript is filled with the last run;
+	//    with concurrent runs, use run.Output or agent.RunAs instead)
 	fmt.Println("Method 1: Using original pointer")
 	scriptJSON, _ := json.MarshalIndent(movieScript, "", "  ")
 	fmt.Println(string(scriptJSON))
@@ -68,9 +69,16 @@ func main() {
 	fmt.Printf("Genre: %s\n", movieScript.Genre)
 	fmt.Printf("Setting: %s\n", movieScript.Setting)
 
-	// 2. Use run.Output (points to the same data)
+	// 2. Use run.Output: this run's own value
 	fmt.Println("\n\nMethod 2: Using run.Output")
 	outputScript := run.Output.(*MovieScript)
 	fmt.Printf("Movie Name: %s\n", outputScript.Name)
-	fmt.Printf("Same pointer? %v\n", movieScript == outputScript)
+
+	// 3. agent.RunAs: the result already typed, safe with concurrent runs
+	fmt.Println("\n\nMethod 3: Using agent.RunAs")
+	typed, _, err := agent.RunAs[MovieScript](structuredOutputAgent, "Create a movie script set in Lisbon")
+	if err != nil {
+		log.Fatalf("Agent run failed: %v", err)
+	}
+	fmt.Printf("Movie Name: %s\n", typed.Name)
 }

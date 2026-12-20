@@ -110,7 +110,6 @@ func main() {
 			fmt.Printf("  Movie Name: %s\n", script.Name)
 			fmt.Printf("  Setting: %s\n", script.Setting)
 			fmt.Printf("  Characters: %v\n", script.Characters)
-			fmt.Printf("  Same pointer? %v\n", movieScript == script)
 		}
 		fmt.Println()
 	}

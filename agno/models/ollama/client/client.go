@@ -108,7 +108,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Mes
 				return nil
 			}
 			var results []models.ToolResult
-			responseTools, results = runTools(resp.Message, maptools, showToolsCall == true)
+			responseTools, results = runTools(resp.Message, maptools, showToolsCall == true, callOptions.ParallelToolCalls)
 			toolResults = append(toolResults, results...)
 			return nil
 		})
@@ -291,7 +291,7 @@ func (c *Client) StreamChatCompletion(ctx context.Context, messages []models.Mes
 		if len(turn.ToolCalls) == 0 {
 			break
 		}
-		answer, _ := runTools(turn, maptools, showToolsCall == true)
+		answer, _ := runTools(turn, maptools, showToolsCall == true, callOptions.ParallelToolCalls)
 		req.Messages = append(req.Messages, answer...)
 		if round+1 >= maxToolRounds {
 			// One last request without tools forces a text answer.
@@ -304,46 +304,53 @@ func (c *Client) StreamChatCompletion(ctx context.Context, messages []models.Mes
 	return nil
 }
 
-// runTools runs the tool calls of an assistant message. It returns the
-// messages that go back to the model, the assistant message with its calls and
-// then one tool message for each call, and what each tool returned. A failed,
-// refused or unknown tool answers with its error, so the model can explain it
-// or try another way.
-func runTools(msg api.Message, tools map[string]toolkit.Tool, show bool) ([]api.Message, []models.ToolResult) {
-	out := []api.Message{{Role: "assistant", Content: msg.Content, ToolCalls: msg.ToolCalls}}
-	var results []models.ToolResult
-	for _, tc := range msg.ToolCalls {
+// runTools runs the tool calls of an assistant message, at the same time when
+// parallel. It returns the messages that go back to the model, the assistant
+// message with its calls and then one tool message for each call in the order
+// of the calls, and what each tool returned. A failed, refused, unknown or
+// panicking tool answers with its error, so the model can explain it or try
+// another way.
+func runTools(msg api.Message, tools map[string]toolkit.Tool, show, parallel bool) ([]api.Message, []models.ToolResult) {
+	type answer struct {
+		msg    api.Message
+		result *models.ToolResult
+	}
+	answers := toolkit.RunCalls(len(msg.ToolCalls), parallel, func(i int) answer {
+		tc := msg.ToolCalls[i]
 		name := tc.Function.Name
-		answer := func(content string) {
-			out = append(out, api.Message{Role: "tool", Content: content, ToolName: name, ToolCallID: tc.ID})
+		reply := func(content string, result *models.ToolResult) answer {
+			return answer{api.Message{Role: "tool", Content: content, ToolName: name, ToolCallID: tc.ID}, result}
 		}
 		tool, ok := tools[name]
 		if !ok {
-			answer("error: unknown tool " + name)
-			continue
+			return reply("error: unknown tool "+name, nil)
 		}
 		args, err := json.Marshal(tc.Function.Arguments)
 		if err != nil {
-			answer("error: " + err.Error())
-			continue
+			return reply("error: "+err.Error(), nil)
 		}
 		if show {
 			pretty, _ := json.MarshalIndent(tc.Function.Arguments, "", "  ")
 			utils.ToolCallPanel(fmt.Sprintf("🚀 Running tool %s with args:\n%s", name, pretty))
 		}
-		res, err := tool.Execute(name, args)
-		result := models.ToolResult{ToolName: name, ToolInput: string(args), Result: res}
+		res, err := toolkit.SafeExecute(tool, name, args)
+		result := &models.ToolResult{ToolName: name, ToolInput: string(args), Result: res}
 		if err != nil {
 			result.Error = err.Error()
-			results = append(results, result)
-			answer("error: " + err.Error())
-			continue
+			return reply("error: "+err.Error(), result)
 		}
-		results = append(results, result)
 		if show {
 			utils.ToolCallPanel(fmt.Sprintf("✅ Tool %s finished", name))
 		}
-		answer(toolText(res))
+		return reply(toolText(res), result)
+	})
+	out := []api.Message{{Role: "assistant", Content: msg.Content, ToolCalls: msg.ToolCalls}}
+	var results []models.ToolResult
+	for _, a := range answers {
+		out = append(out, a.msg)
+		if a.result != nil {
+			results = append(results, *a.result)
+		}
 	}
 	return out, results
 }
