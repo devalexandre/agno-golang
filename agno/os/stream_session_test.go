@@ -2,6 +2,7 @@ package os
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -179,4 +180,62 @@ func TestStreamedRunsMaskPII(t *testing.T) {
 	assert.NotContains(t, asked, "john@example.com")
 	assert.Contains(t, w.Body.String(), "write to [REDACTED_EMAIL]")
 	assert.NotContains(t, w.Body.String(), "mary@example.com")
+}
+
+// The stored run keeps the input the agent accepted, never the original one.
+func TestStoredRunInputIsTheCheckedInput(t *testing.T) {
+	const email = "john@example.com"
+	redact := guardrails.NewPIIDetectionGuardrail(guardrails.WithPIIMode(guardrails.PIIModeRedact))
+	for name, tc := range map[string]struct {
+		cfg    agent.AgentConfig
+		want   string
+		failed bool
+	}{
+		"no checks": {want: "I am " + email},
+		"guardrail": {cfg: agent.AgentConfig{InputGuardrails: []agent.Guardrail{redact}}, want: "I am [REDACTED_EMAIL]"},
+		"hook":      {cfg: agent.AgentConfig{PreRunHooks: agent.GuardrailHooks(redact)}, want: "I am [REDACTED_EMAIL]"},
+		"rejected": {
+			cfg:    agent.AgentConfig{InputGuardrails: []agent.Guardrail{guardrails.NewPIIDetectionGuardrail()}},
+			failed: true,
+		},
+	} {
+		for _, stream := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/stream=%v", name, stream), func(t *testing.T) {
+				var o *AgentOS
+				stored := func() *RunRecord {
+					o.sessionMu.Lock()
+					defer o.sessionMu.Unlock()
+					s, err := o.primaryDB().GetSession(context.Background(), "s")
+					require.NoError(t, err)
+					require.Len(t, s.Runs, 1)
+					r := *s.Runs[0]
+					return &r
+				}
+				tc.cfg.Model = streamFuncModel{fn: func(context.Context, []models.Message) (string, error) {
+					assert.Equal(t, tc.want, stored().RunInput, "input while the run executes")
+					return "ok", nil
+				}}
+				var r *gin.Engine
+				o, r = streamOS(t, tc.cfg)
+				w := doJSON(r, "POST", "/agents/streamer/runs", map[string]interface{}{
+					"message": "I am " + email, "session_id": "s", "stream": stream,
+				})
+				// The end of the run is stored after its last event.
+				require.Eventually(t, func() bool {
+					return stored().Status != string(models.RunStatusRunning)
+				}, 2*time.Second, 5*time.Millisecond)
+				run := stored()
+				assert.Equal(t, tc.want, run.RunInput)
+				assert.Equal(t, tc.failed, run.Status == string(models.RunStatusError))
+				if tc.want != "I am "+email {
+					assert.NotContains(t, w.Body.String(), email)
+					for _, path := range []string{"/sessions", "/sessions/s", "/sessions/s/runs"} {
+						got := doJSON(r, "GET", path+"?type=agent", nil)
+						assert.Equal(t, http.StatusOK, got.Code, path)
+						assert.NotContains(t, got.Body.String(), email, path)
+					}
+				}
+			})
+		}
+	}
 }

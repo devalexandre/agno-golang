@@ -54,6 +54,15 @@ func WithRunID(runID string) RunOption {
 	}
 }
 
+// WithOnInput calls fn with the input as the model will receive it, after the
+// hooks and input guardrails accepted it and before the model is called. fn is
+// not called when the input is rejected.
+func WithOnInput(fn func(input string)) RunOption {
+	return func(o *RunOptions) {
+		o.OnInput = fn
+	}
+}
+
 // executeRun executes fn on a copy of the agent that belongs to this run, with
 // cancellation tracking and status bookkeeping: the response carries RunID,
 // Status (COMPLETED / ERROR / CANCELLED) and, for cancelled runs, the
@@ -204,6 +213,23 @@ func (a *Agent) checkInput(input interface{}, metadata map[string]interface{}) (
 		return "", fmt.Errorf("input validation failed: %w", err)
 	}
 	return in.Content, nil
+}
+
+// acceptInput records the checked input of the run and reports it to the caller.
+func (a *Agent) acceptInput(prompt string, options *RunOptions) {
+	if a.currentRun != nil {
+		a.currentRun.prompt = prompt
+	}
+	if options.OnInput != nil {
+		options.OnInput(prompt)
+	}
+}
+
+// ChecksInput reports whether hooks or guardrails may reject or rewrite the
+// input of a run. When they may, the original input should not be stored; use
+// WithOnInput to get the text to store.
+func (a *Agent) ChecksInput() bool {
+	return len(a.preHooks)+len(a.preRunHooks)+len(a.inputGuardrails) > 0
 }
 
 // checkOutput runs the output guardrails, the post-hooks and the post-run hooks

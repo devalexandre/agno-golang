@@ -67,9 +67,7 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOpti
 	if err != nil {
 		return models.RunResponse{}, err
 	}
-	if a.currentRun != nil {
-		a.currentRun.prompt = prompt
-	}
+	a.acceptInput(prompt, options)
 
 	messages := a.prepareMessages(prompt, nil)
 

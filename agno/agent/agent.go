@@ -1575,9 +1575,7 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 		}
 	}
 
-	if a.currentRun != nil {
-		a.currentRun.prompt = prompt
-	}
+	a.acceptInput(prompt, options)
 
 	// Build system message, replayed history and the current input. Kept as
 	// separate parts so the history can be swapped after a compaction.
