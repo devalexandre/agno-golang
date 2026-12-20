@@ -36,6 +36,7 @@ type Server struct {
 	// when the pair is registered only by riding along with exposures.
 	lifecycleTargets map[string]bool
 	transport        http.Handler
+	pending          pendingCalls
 }
 
 // New builds an MCP server over reg. A nil cfg serves every default tool.
@@ -207,7 +208,7 @@ func (s *Server) invoke(ctx context.Context, d *toolDef, req *mcp.CallToolReques
 	if res == nil {
 		res = &mcp.CallToolResult{}
 	}
-	if res.Content == nil {
+	if res.Content == nil && res.InputRequests == nil {
 		res.Content = []mcp.Content{}
 	}
 	return res, nil

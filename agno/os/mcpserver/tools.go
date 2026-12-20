@@ -199,6 +199,9 @@ func (s *Server) runTool(name, title string, kind component.Kind, idName, desc s
 func (s *Server) continueAvailable() bool { _, ok := s.tools["continue_run"]; return ok }
 
 func (s *Server) runComponent(ctx context.Context, req *mcp.CallToolRequest, c component.Component, args map[string]any) (*mcp.CallToolResult, error) {
+	if isAnswer(req) {
+		return s.resumeAnswered(ctx, req, c)
+	}
 	sessionID := argStr(args, "session_id")
 	if sessionID == "" {
 		// A fresh session per call when omitted (matches REST).
@@ -213,7 +216,7 @@ func (s *Server) runComponent(ctx context.Context, req *mcp.CallToolRequest, c c
 	if err != nil {
 		return nil, err
 	}
-	return s.runResult(c, res), nil
+	return s.resolvePause(ctx, req, c, res, rr.UserID, 0)
 }
 
 func progressReporter(ctx context.Context, req *mcp.CallToolRequest, label string) func(component.Event) {
