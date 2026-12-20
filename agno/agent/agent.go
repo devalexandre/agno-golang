@@ -709,6 +709,11 @@ func (a *Agent) GetModel() models.AgnoModelInterface {
 	return a.model
 }
 
+// GetDescription returns the agent's description, empty when it has none.
+func (a *Agent) GetDescription() string {
+	return a.description
+}
+
 // GetID returns the agent's ID (sessionID as ID)
 func (a *Agent) GetID() string {
 	return a.sessionID
