@@ -208,6 +208,10 @@ func (s *Server) runComponent(ctx context.Context, req *mcp.CallToolRequest, c c
 		sessionID = uuid.NewString()
 	}
 	rr := component.RunRequest{Input: argStr(args, "message"), SessionID: sessionID, UserID: resolveUserID(ctx, argStr(args, "user_id")), RunID: uuid.NewString()}
+	if slot, ok := s.wantsTask(ctx, req); ok && s.startTask(ctx, slot, req, c, rr) {
+		// Replaced by the task in tasksMiddleware.
+		return &mcp.CallToolResult{}, nil
+	}
 	progress := progressReporter(ctx, req, fmt.Sprintf("%s %s", c.Kind(), c.Name()))
 	res, err := component.Stream(ctx, c, rr, func(ev component.Event) error {
 		progress(ev)

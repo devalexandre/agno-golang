@@ -43,11 +43,19 @@ type publishedFile struct {
 	content []byte
 }
 
-// skillsCapabilities declares the Skills extension. Logging is what the SDK
-// declares by default when no capabilities are given.
-func skillsCapabilities() *mcp.ServerCapabilities {
+// capabilities declares the extensions in use, or returns nil, the SDK default,
+// when there is none. Logging is what the SDK declares by default.
+func (s *Server) capabilities() *mcp.ServerCapabilities {
+	if s.cfg.Skills == nil && !s.cfg.EnableTasks {
+		return nil
+	}
 	caps := &mcp.ServerCapabilities{Logging: &mcp.LoggingCapabilities{}}
-	caps.AddExtension(skills.ExtensionID, nil)
+	if s.cfg.Skills != nil {
+		caps.AddExtension(skills.ExtensionID, nil)
+	}
+	if s.cfg.EnableTasks {
+		caps.AddExtension(TasksExtension, nil)
+	}
 	return caps
 }
 

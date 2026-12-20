@@ -95,10 +95,18 @@ func (m *MCPTool) OnURLElicitation(h ElicitationHandler) {
 // clientOptions declares only the kinds of question that have a handler. It
 // returns nil, the SDK defaults, when there is none. m.mu must be held.
 func (m *MCPTool) clientOptions() *mcp.ClientOptions {
-	if m.onForm == nil && m.onURL == nil {
+	if m.onForm == nil && m.onURL == nil && !m.tasks {
 		return nil
 	}
-	e := m.elicitor()
+	opts := &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{
+		RootsV2: &mcp.RootCapabilities{ListChanged: true}, // the SDK default
+	}}
+	if m.tasks {
+		opts.Capabilities.AddExtension(TasksExtension, nil)
+	}
+	if m.onForm == nil && m.onURL == nil {
+		return opts
+	}
 	caps := &mcp.ElicitationCapabilities{}
 	if m.onForm != nil {
 		caps.Form = &mcp.FormElicitationCapabilities{}
@@ -106,13 +114,9 @@ func (m *MCPTool) clientOptions() *mcp.ClientOptions {
 	if m.onURL != nil {
 		caps.URL = &mcp.URLElicitationCapabilities{}
 	}
-	return &mcp.ClientOptions{
-		ElicitationHandler: e.handle,
-		Capabilities: &mcp.ClientCapabilities{
-			RootsV2:     &mcp.RootCapabilities{ListChanged: true}, // the SDK default
-			Elicitation: caps,
-		},
-	}
+	opts.ElicitationHandler = m.elicitor().handle
+	opts.Capabilities.Elicitation = caps
+	return opts
 }
 
 // elicitor keeps its own copy of the handlers, so a question that arrives while
@@ -130,15 +134,20 @@ func (m *MCPTool) elicitor() *elicitor {
 // callTool calls a tool of the server. A server can refuse a call until the user
 // visits a page; the SDK only returns that error, so the question is asked here.
 func (m *MCPTool) callTool(ctx context.Context, name string, args map[string]any) (*mcp.CallToolResult, error) {
-	result, err := m.session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	m.mu.RLock()
+	session, e, timeout, tasks := m.session, m.elicitor(), m.taskTimeout, m.tasks
+	m.mu.RUnlock()
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
-		m.mu.RLock()
-		e := m.elicitor()
-		m.mu.RUnlock()
 		if asked := e.requiredURLs(ctx, err); asked != nil {
 			err = asked
 		}
 		return nil, fmt.Errorf("MCP tool call failed: %w", err)
+	}
+	if task, ok := taskOf(result); ok && tasks {
+		if result, err = m.followTask(ctx, session, e, timeout, task); err != nil {
+			return nil, fmt.Errorf("MCP tool call failed: %w", err)
+		}
 	}
 	return result, nil
 }

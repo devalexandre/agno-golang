@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/devalexandre/agno-golang/agno/tools/toolkit"
 	"github.com/modelcontextprotocol/go-sdk/extensions/skills"
@@ -34,6 +35,10 @@ type MCPTool struct {
 
 	// Perguntas do servidor ao usuário (ver elicitation.go)
 	onForm, onURL ElicitationHandler
+
+	// Extensão Tasks (ver tasks.go)
+	tasks       bool
+	taskTimeout time.Duration
 }
 
 // NewMCPTool cria uma nova instância MCPTool
@@ -92,6 +97,12 @@ func (m *MCPTool) Connect(ctx context.Context) error {
 		// Preparar comando e conectar usando CommandTransport
 		parts := strings.Fields(m.command)
 		transport = &mcp.CommandTransport{Command: exec.Command(parts[0], parts[1:]...)}
+	}
+	if m.tasks {
+		if err := addTaskMethods(m.client); err != nil {
+			return fmt.Errorf("failed to enable MCP tasks: %w", err)
+		}
+		transport = &tasksTransport{inner: withTaskRouting(transport)}
 	}
 	session, err := m.client.Connect(ctx, transport, nil)
 	if err != nil {

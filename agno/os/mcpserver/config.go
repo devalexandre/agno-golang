@@ -122,6 +122,22 @@ type Config struct {
 	// sessions.
 	DisableElicitation bool
 
+	// EnableTasks serves the MCP Tasks extension (io.modelcontextprotocol/tasks).
+	// A run tool call from a client that declares the extension returns a task at
+	// once and the run goes on in the background: the client polls tasks/get,
+	// answers the questions of a paused run with tasks/update (as with
+	// elicitation) and stops the run with tasks/cancel. Other tools, and clients
+	// that do not declare the extension, are served as usual.
+	//
+	// Only clients on MCP 2026-07-28 use tasks; over HTTP that needs Stateless.
+	// Tasks live in this process: they are lost on restart, and behind a load
+	// balancer the task requests must reach the process that holds the task
+	// (they carry its id in the Mcp-Name header). Each task is reachable only by
+	// the authenticated caller that started it; with anonymous callers the task id
+	// is the only secret. Status is not pushed (no notifications/tasks): clients
+	// poll.
+	EnableTasks bool
+
 	// ResultMode is "trimmed" (default) or "full".
 	ResultMode string
 

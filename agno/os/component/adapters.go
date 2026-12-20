@@ -104,6 +104,10 @@ func (c *AgentComponent) RedactInput(text string) string { return c.agent.Redact
 func agentRunOptions(req RunRequest) []interface{} {
 	// Passed as the unnamed func type: Agent.Run type-asserts func(*RunOptions).
 	var opts []interface{}
+	if req.RunID != "" {
+		// Registers the run under this id, so CancelRun can stop it.
+		opts = append(opts, (func(*agent.RunOptions))(agent.WithRunID(req.RunID)))
+	}
 	if req.SessionID != "" {
 		opts = append(opts, (func(*agent.RunOptions))(agent.WithSessionID(req.SessionID)))
 	}
