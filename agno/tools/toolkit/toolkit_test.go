@@ -1,6 +1,7 @@
 package toolkit
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sync/atomic"
@@ -324,5 +325,44 @@ func TestSchemaGeneration(t *testing.T) {
 	required := schema["required"].([]string)
 	if len(required) != 2 {
 		t.Fatalf("expected 2 required fields, got %d", len(required))
+	}
+}
+
+func TestExecuteFunctionSignatures(t *testing.T) {
+	tk := newTestToolkit()
+	tk.Register("CtxStruct", "context and struct", tk, func(ctx context.Context, p addParams) (int, error) {
+		if ctx == nil {
+			return 0, errors.New("nil context")
+		}
+		return p.A + p.B, nil
+	}, addParams{})
+	tk.Register("CtxMap", "context and map", tk, func(_ context.Context, args map[string]interface{}) (int, error) {
+		return len(args), nil
+	}, addParams{})
+	tk.Register("Map", "map", tk, func(args map[string]interface{}) (float64, error) {
+		a, _ := args["a"].(float64)
+		return a, nil
+	}, addParams{})
+	tk.Register("Bad", "unsupported", tk, func(a, b int) (int, error) { return a + b, nil }, addParams{})
+	tk.Register("NoError", "unsupported", tk, func(p addParams) int { return p.A }, addParams{})
+
+	for _, tc := range []struct {
+		method, input string
+		want          interface{}
+	}{
+		{"CtxStruct", `{"a":2,"b":3}`, 5},
+		{"CtxMap", `{"a":2}`, 1},
+		{"Map", `{"a":"2"}`, 2.0},
+	} {
+		got, err := tk.Execute(tk.Name+"_"+tc.method, json.RawMessage(tc.input))
+		if err != nil || got != tc.want {
+			t.Errorf("%s = %v, %v; want %v", tc.method, got, err, tc.want)
+		}
+	}
+
+	for _, method := range []string{"Bad", "NoError"} {
+		if _, err := tk.Execute(tk.Name+"_"+method, json.RawMessage(`{"a":1}`)); err == nil {
+			t.Errorf("%s: want an error for an unsupported signature", method)
+		}
 	}
 }

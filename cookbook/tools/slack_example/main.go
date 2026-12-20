@@ -114,7 +114,7 @@ func main() {
 	paramsJSON, _ := json.Marshal(map[string]interface{}{
 		"limit": 10,
 	})
-	result, err := slackTool.Execute("list_channels", paramsJSON)
+	result, err := slackTool.Execute("slack_listChannels", paramsJSON)
 	if err != nil {
 		log.Printf("Error: %v", err)
 	} else {

@@ -7,48 +7,48 @@ This example demonstrates how to use the comprehensive Slack Tool integration wi
 The Slack Tool provides complete integration with Slack's API, including:
 
 ### Message Operations
-- **send_message**: Send messages to channels with support for blocks and attachments
-- **send_thread_reply**: Reply to message threads
-- **update_message**: Update existing messages
-- **delete_message**: Delete messages
+- **slack_sendMessage**: Send messages to channels with support for blocks and attachments
+- **slack_sendThreadReply**: Reply to message threads
+- **slack_updateMessage**: Update existing messages
+- **slack_deleteMessage**: Delete messages
 
 ### Channel Operations
-- **list_channels**: List all channels in the workspace
-- **get_channel_info**: Get detailed information about a channel
-- **get_channel_history**: Retrieve message history from a channel
-- **create_channel**: Create new public or private channels
-- **archive_channel**: Archive channels
-- **set_channel_topic**: Set channel topics
-- **set_channel_purpose**: Set channel purposes
+- **slack_listChannels**: List all channels in the workspace
+- **slack_getChannelInfo**: Get detailed information about a channel
+- **slack_getChannelHistory**: Retrieve message history from a channel
+- **slack_createChannel**: Create new public or private channels
+- **slack_archiveChannel**: Archive channels
+- **slack_setChannelTopic**: Set channel topics
+- **slack_setChannelPurpose**: Set channel purposes
 
 ### User Operations
-- **invite_to_channel**: Invite users to channels
-- **remove_from_channel**: Remove users from channels
-- **get_user_info**: Get detailed user information
-- **list_users**: List all users in the workspace
-- **get_user_presence**: Check user presence status
+- **slack_inviteToChannel**: Invite users to channels
+- **slack_removeFromChannel**: Remove users from channels
+- **slack_getUserInfo**: Get detailed user information
+- **slack_listUsers**: List all users in the workspace
+- **slack_getUserPresence**: Check user presence status
 
 ### File Operations
-- **upload_file**: Upload files to channels
-- **list_files**: List files in the workspace
-- **delete_file**: Delete files
+- **slack_uploadFile**: Upload files to channels
+- **slack_listFiles**: List files in the workspace
+- **slack_deleteFile**: Delete files
 
 ### Reaction Operations
-- **add_reaction**: Add emoji reactions to messages
-- **remove_reaction**: Remove emoji reactions from messages
-- **get_reactions**: Get all reactions for a message
+- **slack_addReaction**: Add emoji reactions to messages
+- **slack_removeReaction**: Remove emoji reactions from messages
+- **slack_getReactions**: Get all reactions for a message
 
 ### Search Operations
-- **search_messages**: Search for messages in the workspace
-- **search_files**: Search for files in the workspace
+- **slack_searchMessages**: Search for messages in the workspace
+- **slack_searchFiles**: Search for files in the workspace
 
 ### Thread Operations
-- **get_thread_replies**: Get all replies in a thread
+- **slack_getThreadReplies**: Get all replies in a thread
 
 ### Pin Operations
-- **pin_message**: Pin messages to channels
-- **unpin_message**: Unpin messages from channels
-- **list_pins**: List all pinned messages in a channel
+- **slack_pinMessage**: Pin messages to channels
+- **slack_unpinMessage**: Unpin messages from channels
+- **slack_listPins**: List all pinned messages in a channel
 
 ## Prerequisites
 
@@ -121,37 +121,45 @@ response, err := agent.Run(ctx, "Send a message 'Hello team!' to #general")
 // Create Slack tool
 slackTool := tools.NewSlackTool(slackToken)
 
+// Execute takes the method name, prefixed with "slack_", and JSON arguments
+call := func(method string, args map[string]interface{}) (string, error) {
+    input, err := json.Marshal(args)
+    if err != nil {
+        return "", err
+    }
+    result, err := slackTool.Execute(method, input)
+    if err != nil {
+        return "", err
+    }
+    return result.(string), nil
+}
+
 // Send a message directly
-result, err := slackTool.Execute(ctx, map[string]interface{}{
-    "action":  "send_message",
+result, err := call("slack_sendMessage", map[string]interface{}{
     "channel": "C1234567890", // Channel ID
     "text":    "Hello from Agno!",
 })
 
 // List channels
-result, err := slackTool.Execute(ctx, map[string]interface{}{
-    "action": "list_channels",
+result, err := call("slack_listChannels", map[string]interface{}{
     "limit":  10,
 })
 
 // Get channel history
-result, err := slackTool.Execute(ctx, map[string]interface{}{
-    "action":  "get_channel_history",
+result, err := call("slack_getChannelHistory", map[string]interface{}{
     "channel": "C1234567890",
     "limit":   20,
 })
 
 // Add reaction to message
-result, err := slackTool.Execute(ctx, map[string]interface{}{
-    "action":    "add_reaction",
+result, err := call("slack_addReaction", map[string]interface{}{
     "channel":   "C1234567890",
     "timestamp": "1234567890.123456",
     "emoji":     "thumbsup",
 })
 
 // Upload file
-result, err := slackTool.Execute(ctx, map[string]interface{}{
-    "action":   "upload_file",
+result, err := call("slack_uploadFile", map[string]interface{}{
     "channels": "C1234567890",
     "content":  "File content here",
     "filename": "report.txt",
@@ -165,8 +173,7 @@ result, err := slackTool.Execute(ctx, map[string]interface{}{
 
 ```go
 // Send a message and get timestamp
-result, _ := slackTool.Execute(ctx, map[string]interface{}{
-    "action":  "send_message",
+result, _ := call("slack_sendMessage", map[string]interface{}{
     "channel": "C1234567890",
     "text":    "Starting a discussion",
 })
@@ -177,16 +184,14 @@ json.Unmarshal([]byte(result), &response)
 timestamp := response["timestamp"].(string)
 
 // Reply in thread
-slackTool.Execute(ctx, map[string]interface{}{
-    "action":    "send_thread_reply",
+call("slack_sendThreadReply", map[string]interface{}{
     "channel":   "C1234567890",
     "thread_ts": timestamp,
     "text":      "This is a reply in the thread",
 })
 
 // Get all thread replies
-slackTool.Execute(ctx, map[string]interface{}{
-    "action":    "get_thread_replies",
+call("slack_getThreadReplies", map[string]interface{}{
     "channel":   "C1234567890",
     "thread_ts": timestamp,
 })
@@ -196,29 +201,25 @@ slackTool.Execute(ctx, map[string]interface{}{
 
 ```go
 // Create a new channel
-result, _ := slackTool.Execute(ctx, map[string]interface{}{
-    "action":     "create_channel",
+result, _ := call("slack_createChannel", map[string]interface{}{
     "name":       "project-alpha",
     "is_private": false,
 })
 
 // Set channel topic
-slackTool.Execute(ctx, map[string]interface{}{
-    "action":  "set_channel_topic",
+call("slack_setChannelTopic", map[string]interface{}{
     "channel": "C1234567890",
     "topic":   "Discussion about Project Alpha",
 })
 
 // Set channel purpose
-slackTool.Execute(ctx, map[string]interface{}{
-    "action":  "set_channel_purpose",
+call("slack_setChannelPurpose", map[string]interface{}{
     "channel": "C1234567890",
     "purpose": "Coordinate Project Alpha development",
 })
 
 // Invite users to channel
-slackTool.Execute(ctx, map[string]interface{}{
-    "action":  "invite_to_channel",
+call("slack_inviteToChannel", map[string]interface{}{
     "channel": "C1234567890",
     "users":   []string{"U1234567890", "U0987654321"},
 })
@@ -228,22 +229,19 @@ slackTool.Execute(ctx, map[string]interface{}{
 
 ```go
 // Search messages
-result, _ := slackTool.Execute(ctx, map[string]interface{}{
-    "action": "search_messages",
+result, _ := call("slack_searchMessages", map[string]interface{}{
     "query":  "project deadline",
     "count":  20,
 })
 
 // Search files
-result, _ := slackTool.Execute(ctx, map[string]interface{}{
-    "action": "search_files",
+result, _ := call("slack_searchFiles", map[string]interface{}{
     "query":  "report.pdf",
     "count":  10,
 })
 
 // List files by user
-result, _ := slackTool.Execute(ctx, map[string]interface{}{
-    "action": "list_files",
+result, _ := call("slack_listFiles", map[string]interface{}{
     "user":   "U1234567890",
     "count":  20,
 })
@@ -251,23 +249,19 @@ result, _ := slackTool.Execute(ctx, map[string]interface{}{
 
 ## Error Handling
 
-All methods return JSON responses with a `success` field:
+On success, every method returns a JSON string with `"success": true` and its data:
 
 ```json
 {
   "success": true,
-  "message": "Operation completed successfully",
-  "data": { ... }
+  "message": "Message sent successfully",
+  "channel": "C1234567890",
+  "timestamp": "1234567890.123456"
 }
 ```
 
-On error:
-```json
-{
-  "success": false,
-  "error": "Error message here"
-}
-```
+On failure, `Execute` returns a Go error, such as `failed to send message: channel_not_found`.
+An agent receives that error as the tool's answer.
 
 ## Best Practices
 
@@ -275,7 +269,7 @@ On error:
 2. **Token Security**: Never commit tokens to version control
 3. **Scopes**: Request only the OAuth scopes you need
 4. **Channel IDs**: Use channel IDs (not names) for reliability
-5. **Error Handling**: Always check the `success` field in responses
+5. **Error Handling**: Always check the returned `error`
 6. **Timestamps**: Store message timestamps for thread replies and reactions
 
 ## Common Use Cases
