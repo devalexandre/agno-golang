@@ -2,6 +2,7 @@ package v2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -147,37 +148,32 @@ func (p *Parallel) Execute(ctx context.Context, input *StepInput) (*StepOutput, 
 	}
 
 	resultChan := make(chan result, len(p.Steps))
-	errorChan := make(chan error, len(p.Steps))
-	semaphore := make(chan struct{}, p.MaxConcurrency)
+	limit := p.MaxConcurrency
+	if limit <= 0 || limit > len(p.Steps) {
+		limit = len(p.Steps)
+	}
+	semaphore := make(chan struct{}, limit)
 
-	// Create a context that can be cancelled if fail-fast is enabled
+	// Cancelled when the parallel step is done with the others: fail-fast
+	// after an error, a race after the first success, or a timeout.
 	execCtx, cancelExec := context.WithCancel(ctx)
 	defer cancelExec()
 
-	// WaitGroup to track all goroutines
-	var wg sync.WaitGroup
-
-	// Launch goroutines for each step
 	for i, item := range p.Steps {
-		wg.Add(1)
 		stepName := p.getStepName(item, i)
 
-		go func(idx int, stepItem interface{}, name string) {
-			defer wg.Done()
-
+		go func(stepItem interface{}, name string) {
 			// Acquire semaphore (limit concurrency)
 			select {
 			case semaphore <- struct{}{}:
 				defer func() { <-semaphore }()
 			case <-execCtx.Done():
+				resultChan <- result{name: name, err: execCtx.Err()}
 				return
 			}
-
-			// Check if we should continue (for fail-fast mode)
-			select {
-			case <-execCtx.Done():
+			if err := execCtx.Err(); err != nil {
+				resultChan <- result{name: name, err: err}
 				return
-			default:
 			}
 
 			// Create a copy of input for this step
@@ -191,71 +187,67 @@ func (p *Parallel) Execute(ctx context.Context, input *StepInput) (*StepOutput, 
 				PreviousStepOutputs: make(map[string]*StepOutput),
 			}
 			stepInput.inheritRuntime(input)
-
-			// Copy previous step outputs
-			if input.PreviousStepOutputs != nil {
-				for k, v := range input.PreviousStepOutputs {
-					stepInput.PreviousStepOutputs[k] = v
-				}
+			for k, v := range input.PreviousStepOutputs {
+				stepInput.PreviousStepOutputs[k] = v
 			}
 
-			// Execute the step
-			output, err := p.executeStep(execCtx, stepItem, stepInput)
-
-			// Ensure output has the step name
+			output, err := p.safeExecuteStep(execCtx, stepItem, stepInput)
 			if output != nil && output.StepName == "" {
 				output.StepName = name
 			}
-
 			if err != nil {
-				if p.FailFast && !p.ContinueOnError {
-					cancelExec() // Cancel all other executions
-				}
-				errorChan <- fmt.Errorf("parallel step '%s' failed: %w", name, err)
-				if !p.ContinueOnError {
-					return
-				}
+				err = fmt.Errorf("parallel step '%s' failed: %w", name, err)
 			}
-
-			// Send result
-			resultChan <- result{
-				name:   name,
-				output: output,
-				err:    err,
-			}
-
-		}(i, item, stepName)
+			// The channel holds one result per step, so this never blocks,
+			// even after the parallel step has returned.
+			resultChan <- result{name: name, output: output, err: err}
+		}(item, stepName)
 	}
 
-	// Wait for all goroutines to complete
-	go func() {
-		wg.Wait()
-		close(resultChan)
-		close(errorChan)
-	}()
-
-	// Collect results
-	var errors []error
+	race := !p.WaitForAll && !p.FailFast
+	var errs []error
 	successCount := 0
 	failureCount := 0
+	won := false
 
-	for r := range resultChan {
+collect:
+	for received := 0; received < len(p.Steps); received++ {
+		var r result
+		select {
+		case r = <-resultChan:
+		case <-ctx.Done():
+			// Timeout or cancellation of the run: steps that ignore the
+			// context are left to finish on their own.
+			return nil, fmt.Errorf("parallel '%s': %w", p.Name, context.Cause(ctx))
+		}
 		if r.err != nil {
-			failureCount++
-			if !p.ContinueOnError {
-				errors = append(errors, r.err)
+			if won && errors.Is(r.err, context.Canceled) {
+				continue // a loser of the race, stopped
 			}
-		} else {
-			successCount++
-			p.mu.Lock()
-			p.outputs[r.name] = r.output
-			p.mu.Unlock()
+			failureCount++
+			errs = append(errs, r.err)
+			if p.FailFast && !p.ContinueOnError {
+				cancelExec()
+				break collect
+			}
+			continue
+		}
+		successCount++
+		p.mu.Lock()
+		p.outputs[r.name] = r.output
+		p.mu.Unlock()
+		if race && !won {
+			won = true
+			cancelExec() // the first answer wins; stop the others
+			break collect
 		}
 	}
 
-	// Check for errors
-	if len(errors) > 0 && !p.ContinueOnError {
-		return nil, fmt.Errorf("parallel execution failed with %d errors: %v", len(errors), errors[0])
+	switch {
+	case race && !won && len(errs) > 0:
+		return nil, fmt.Errorf("parallel '%s': every step failed: %w", p.Name, errors.Join(errs...))
+	case !race && len(errs) > 0 && !p.ContinueOnError:
+		return nil, fmt.Errorf("parallel execution failed with %d errors: %w", len(errs), errors.Join(errs...))
 	}
 
 	endTime := time.Now()
@@ -296,7 +288,26 @@ func (p *Parallel) Execute(ctx context.Context, input *StepInput) (*StepOutput, 
 		}
 	}
 
+	if race {
+		// A race has one answer: the winner's, as it is.
+		for name, winner := range p.outputs {
+			output.Content = winner.Content
+			output.Metadata["winner"] = name
+		}
+	}
+
 	return output, nil
+}
+
+// safeExecuteStep runs one step and turns a panic into its error, so a step
+// that panics fails alone instead of taking the program down.
+func (p *Parallel) safeExecuteStep(ctx context.Context, item interface{}, input *StepInput) (out *StepOutput, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, err = nil, fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return p.executeStep(ctx, item, input)
 }
 
 // executeStep executes a single step
@@ -361,7 +372,9 @@ func ParallelGroup(steps ...interface{}) *Parallel {
 	)
 }
 
-// ParallelRace creates a parallel execution that returns as soon as one completes
+// ParallelRace runs the steps at the same time and returns the first one that
+// succeeds; the others are cancelled. Its Content is the winner's, and
+// Metadata["winner"] names it. It fails only when every step fails.
 func ParallelRace(steps ...interface{}) *Parallel {
 	return NewParallel(
 		WithParallelSteps(steps...),
