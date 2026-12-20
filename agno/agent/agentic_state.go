@@ -110,12 +110,12 @@ func NewAgenticStateTool(agent *Agent) toolkit.Tool {
 }
 
 // WithAgenticStateContext adds session state to the context for tools to access
-// This is stored in RunOptions metadata
+// The context carries a copy: use SetSessionState to change the state.
 func WithAgenticStateContext(ctx context.Context, agent *Agent) context.Context {
 	if !agent.enableAgenticState {
 		return ctx
 	}
-	return context.WithValue(ctx, "session_state", agent.sessionState)
+	return context.WithValue(ctx, "session_state", agent.session.stateCopy())
 }
 
 // GetAgenticStateFromContext retrieves session state from context

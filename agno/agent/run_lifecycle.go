@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/devalexandre/agno-golang/agno/metrics"
@@ -18,6 +19,10 @@ type runState struct {
 	prompt     string
 	compaction *models.CompactionRecord
 	metrics    *metrics.RunMetrics
+	// hitl records the tool calls of the model invocation in progress.
+	hitl atomic.Pointer[hitlRecorder]
+	// learningIDs are the learnings retrieved into this run's context.
+	learningIDs []string
 }
 
 // applyRunOptions collects run options. It accepts both RunOption values and
@@ -47,32 +52,36 @@ func WithRunID(runID string) RunOption {
 	}
 }
 
-// executeRun wraps a run with cancellation tracking and status bookkeeping:
-// the response carries RunID, Status (COMPLETED / ERROR / CANCELLED) and, for
-// cancelled runs, the CancellationStage at which cancellation hit.
-func (a *Agent) executeRun(options *RunOptions, fn func() (models.RunResponse, error)) (models.RunResponse, error) {
+// executeRun executes fn on a copy of the agent that belongs to this run, with
+// cancellation tracking and status bookkeeping: the response carries RunID,
+// Status (COMPLETED / ERROR / CANCELLED) and, for cancelled runs, the
+// CancellationStage at which cancellation hit. parent overrides the agent's
+// context when not nil.
+func (a *Agent) executeRun(parent context.Context, options *RunOptions, fn func(run *Agent) (models.RunResponse, error)) (models.RunResponse, error) {
 	runID := ""
 	if options != nil && options.RunID != nil && *options.RunID != "" {
 		runID = *options.RunID
 	} else {
 		runID = uuid.New().String()
 	}
+	if parent == nil {
+		parent = a.ctxOrBackground()
+	}
 
-	runCtx := a.trackRun(runID)
-	prevCtx, prevRun := a.ctx, a.currentRun
-	state := &runState{id: runID, metrics: a.newRunMetrics()}
-	a.ctx, a.currentRun = runCtx, state
-	defer func() {
-		a.ctx, a.currentRun = prevCtx, prevRun
-		a.untrackRun(runID)
-	}()
+	run, release := a.fork(options)
+	defer release()
+	state := &runState{id: runID, metrics: run.newRunMetrics()}
+	run.currentRun = state
+	runCtx, untrack := run.trackRun(runID, parent)
+	defer untrack()
+	run.ctx = runCtx
 
 	finish := func(resp models.RunResponse) models.RunResponse {
 		if resp.RunID == "" {
 			resp.RunID = runID
 		}
 		if resp.SessionID == "" {
-			resp.SessionID = a.sessionID
+			resp.SessionID = run.sessionID
 		}
 		if resp.CreatedAt == 0 {
 			resp.CreatedAt = time.Now().Unix()
@@ -92,7 +101,8 @@ func (a *Agent) executeRun(options *RunOptions, fn func() (models.RunResponse, e
 		}), err
 	}
 
-	resp, err := fn()
+	run.openSession()
+	resp, err := fn(run)
 	resp = finish(resp)
 	switch {
 	case err == nil && resp.Status == models.RunStatusPaused:
@@ -101,7 +111,7 @@ func (a *Agent) executeRun(options *RunOptions, fn func() (models.RunResponse, e
 	case err == nil:
 		resp.Status = models.RunStatusCompleted
 		resp.CancellationStage = ""
-		a.generateFollowups(runCtx, state, &resp)
+		run.generateFollowups(runCtx, state, &resp)
 	case runCtx.Err() != nil || errors.Is(err, context.Canceled):
 		resp.Status = models.RunStatusCancelled
 		resp.CancellationStage = models.CancellationStageExecuting
@@ -148,4 +158,12 @@ func (a *Agent) generateFollowups(ctx context.Context, state *runState, resp *mo
 		return
 	}
 	resp.Followups = suggestions
+}
+
+// retrievedLearnings returns the IDs of the learnings used by this run.
+func (a *Agent) retrievedLearnings() []string {
+	if a.currentRun == nil {
+		return nil
+	}
+	return a.currentRun.learningIDs
 }

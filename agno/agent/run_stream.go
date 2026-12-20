@@ -52,18 +52,12 @@ func (a *Agent) RunStream(prompt string, fn func([]byte) error) error {
 // the agent has a DB and a session ID.
 func (a *Agent) RunStreamWithResponse(prompt string, fn func([]byte) error, opts ...interface{}) (models.RunResponse, error) {
 	options := applyRunOptions(opts)
-	return a.executeRun(options, func() (models.RunResponse, error) {
-		return a.runStream(prompt, fn, options)
+	return a.executeRun(nil, options, func(run *Agent) (models.RunResponse, error) {
+		return run.runStream(prompt, fn)
 	})
 }
 
-func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOptions) (models.RunResponse, error) {
-	if options.SessionID != nil {
-		a.sessionID = *options.SessionID
-	}
-	if options.UserID != nil {
-		a.userID = *options.UserID
-	}
+func (a *Agent) runStream(prompt string, fn func([]byte) error) (models.RunResponse, error) {
 	if a.currentRun != nil {
 		a.currentRun.prompt = prompt
 	}
@@ -113,11 +107,10 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOpti
 		}
 	}
 	if a.addHistoryToMessages {
-		a.messages = append(a.messages,
+		a.appendHistory(
 			models.Message{Role: "user", Content: prompt},
 			models.Message{Role: "assistant", Content: responseContent},
 		)
-		a.trimHistory()
 	}
 
 	hitlRec.mu.Lock()

@@ -201,14 +201,25 @@ func (m *Manager) Compress(ctx context.Context, messages []models.Message, runMe
 type compressingTool struct {
 	toolkit.Tool
 	m       *Manager
-	ctx     context.Context
+	ctx     func() context.Context
 	metrics func() *metrics.RunMetrics
 }
 
 // Wrap returns tool whose oversized string results are compressed. metricsFn
 // (optional) returns the run's collector for compression-model usage.
 func (m *Manager) Wrap(ctx context.Context, tool toolkit.Tool, metricsFn func() *metrics.RunMetrics) toolkit.Tool {
-	return &compressingTool{Tool: tool, m: m, ctx: ctx, metrics: metricsFn}
+	return &compressingTool{Tool: tool, m: m, ctx: func() context.Context { return ctx }, metrics: metricsFn}
+}
+
+// Rebind returns a copy of a tool wrapped by this manager, using another
+// context and metrics collector. inner maps the wrapped tool. ok is false when
+// t was not wrapped by m.
+func (m *Manager) Rebind(t toolkit.Tool, ctx func() context.Context, metricsFn func() *metrics.RunMetrics, inner func(toolkit.Tool) toolkit.Tool) (toolkit.Tool, bool) {
+	c, ok := t.(*compressingTool)
+	if !ok || c.m != m {
+		return t, false
+	}
+	return &compressingTool{Tool: inner(c.Tool), m: m, ctx: ctx, metrics: metricsFn}, true
 }
 
 func (c *compressingTool) Execute(methodName string, input json.RawMessage) (interface{}, error) {
@@ -238,7 +249,7 @@ func (c *compressingTool) Execute(methodName string, input json.RawMessage) (int
 	if c.metrics != nil {
 		rm = c.metrics()
 	}
-	out, cErr := c.m.CompressText(c.ctx, methodName, text, rm)
+	out, cErr := c.m.CompressText(c.ctx(), methodName, text, rm)
 	if cErr != nil {
 		return result, nil
 	}

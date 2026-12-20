@@ -41,7 +41,7 @@ type Tools struct {
 	scopeMu  sync.RWMutex
 	scope    RunScope
 	scopeFn  func() RunScope
-	locks    sync.Map // path -> *sync.Mutex
+	locks    *sync.Map // path -> *sync.Mutex, shared with WithScope copies
 	readOnly bool
 }
 
@@ -71,7 +71,7 @@ func NewTools(f *FileSystem, opts ...ToolsOption) *Tools {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	t := &Tools{fs: f, scope: cfg.scope, scopeFn: cfg.scopeFn, readOnly: f.ReadOnly}
+	t := &Tools{fs: f, scope: cfg.scope, scopeFn: cfg.scopeFn, readOnly: f.ReadOnly, locks: &sync.Map{}}
 	t.Toolkit = toolkit.NewToolkit()
 	t.Toolkit.Name = f.toolName
 	if cfg.name != "" {
@@ -85,6 +85,15 @@ func NewTools(f *FileSystem, opts ...ToolsOption) *Tools {
 		t.register(name)
 	}
 	return t
+}
+
+// WithScope returns a copy of the toolkit that resolves identities with fn. The
+// copy shares the per-path locks, so concurrent writers stay serialized.
+func (t *Tools) WithScope(fn func() RunScope) *Tools {
+	c := NewTools(t.fs, WithScopeFunc(fn), WithToolkitName(t.Toolkit.Name))
+	c.locks = t.locks
+	c.Toolkit = *t.Toolkit.WithMethodsOf(&c.Toolkit)
+	return c
 }
 
 // ToolName returns the configured toolkit name ("" = default "filesystem").

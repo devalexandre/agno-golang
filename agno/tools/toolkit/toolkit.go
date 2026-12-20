@@ -256,6 +256,23 @@ func (tk *Toolkit) ClearCache() {
 	})
 }
 
+// WithMethodsOf returns a copy of the toolkit whose methods run on the receivers
+// registered in src (matched by name). Names, schemas, flags, hooks, filters and
+// cache settings are kept; cached results are not, since they depend on the
+// receiver. It lets a toolkit be rebound to another receiver.
+func (tk *Toolkit) WithMethodsOf(src *Toolkit) *Toolkit {
+	c := *tk
+	c.cache = nil
+	c.methods = make(map[string]Method, len(tk.methods))
+	for name, m := range tk.methods {
+		if sm, ok := src.methods[name]; ok {
+			m.Receiver, m.Function = sm.Receiver, sm.Function
+		}
+		c.methods[name] = m
+	}
+	return &c
+}
+
 // --- Execution ---
 
 // Execute runs the function associated with a method, passing the JSON input.

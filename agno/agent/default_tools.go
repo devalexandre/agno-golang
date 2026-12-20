@@ -82,7 +82,7 @@ func (rcht *ReadChatHistoryToolkit) ReadHistory(params ReadHistoryParams) (strin
 		params.Limit = 10
 	}
 
-	runs, err := rcht.agent.db.GetRunsForSession(rcht.agent.ctx, rcht.agent.sessionID)
+	runs, err := rcht.agent.storedRuns()
 	if err != nil {
 		return "", fmt.Errorf("failed to get chat history: %w", err)
 	}
@@ -123,7 +123,7 @@ type SearchHistoryParams struct {
 
 // SearchHistory searches for specific content in conversation history
 func (rcht *ReadChatHistoryToolkit) SearchHistory(params SearchHistoryParams) (string, error) {
-	runs, err := rcht.agent.db.GetRunsForSession(rcht.agent.ctx, rcht.agent.sessionID)
+	runs, err := rcht.agent.storedRuns()
 	if err != nil {
 		return "", fmt.Errorf("failed to get chat history: %w", err)
 	}
@@ -287,7 +287,7 @@ func (rth *ReadToolCallHistoryToolkit) ReadToolHistory(params ReadToolHistoryPar
 		Args     string
 	}
 
-	for i, msg := range rth.agent.messages {
+	for i, msg := range rth.agent.session.history().messages {
 		if len(msg.ToolCalls) > 0 {
 			for _, tc := range msg.ToolCalls {
 				toolCalls = append(toolCalls, struct {
@@ -343,7 +343,7 @@ func (rth *ReadToolCallHistoryToolkit) GetToolStats(params GetToolStatsParams) (
 	toolCounts := make(map[string]int)
 	totalCalls := 0
 
-	for _, msg := range rth.agent.messages {
+	for _, msg := range rth.agent.session.history().messages {
 		if len(msg.ToolCalls) > 0 {
 			for _, tc := range msg.ToolCalls {
 				toolCounts[tc.Function.Name]++

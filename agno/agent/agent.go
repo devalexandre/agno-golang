@@ -2,13 +2,14 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"reflect"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/devalexandre/agno-golang/agno/approval"
@@ -246,9 +247,23 @@ type AgentConfig struct {
 	CompressionManager *compression.Manager
 	// DisableRunMetrics turns off typed run metrics collection.
 	DisableRunMetrics bool
+
+	// MaxCachedSessions bounds how many idle sessions keep their history in
+	// memory (default DefaultMaxCachedSessions). The least recently used ones
+	// are dropped; with a DB they are reloaded on the next run, without one
+	// their history is lost.
+	MaxCachedSessions int
 }
 
+// Agent runs a model with tools, memory and knowledge. It is safe for concurrent
+// use: every run executes on its own copy (see run_isolation.go), so runs of
+// different sessions or users never see each other's context or history.
 type Agent struct {
+	// shared is common to the agent and all of its runs.
+	shared *agentShared
+	// session is the conversation of this agent, or of the run on a run copy.
+	session *sessionMemory
+
 	framework              *frameworkModules
 	ctx                    context.Context
 	model                  models.AgnoModelInterface
@@ -287,8 +302,7 @@ type Agent struct {
 	enableAgenticState      bool
 
 	// Compaction
-	compactor        *compaction.Compactor
-	compactionRecord *compaction.Record
+	compactor *compaction.Compactor
 
 	// Follow-up suggestions
 	followups *FollowupConfig
@@ -297,21 +311,9 @@ type Agent struct {
 	currentRun *runState
 
 	// Human-in-the-loop
-	hitlMu        sync.Mutex
-	hitl          *hitlRecorder
-	pausedRuns    map[string]*pausedRun
 	approvalStore approval.Store
 	preRunHooks   []Hook
 	postRunHooks  []Hook
-
-	// Session state
-	messages     []models.Message
-	runs         []*storage.AgentRun
-	sessionState map[string]interface{} // Dynamic state that tools can modify
-
-	// Active runs tracking for cancellation
-	activeRuns map[string]context.CancelFunc
-	runMutex   sync.RWMutex
 
 	// Knowledge
 	knowledge             knowledge.Knowledge
@@ -354,11 +356,6 @@ type Agent struct {
 
 	// Learning Manager
 	learningManager interface{}
-	lastTurnByUser  map[string]struct {
-		userMsg      string
-		assistantMsg string
-	}
-	lastLearningRetrievedIDsByUser map[string][]string
 
 	parseResponse bool
 
@@ -457,7 +454,7 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 		instructions:          config.Instructions,
 		expected_output:       config.ExpectedOutput,
 		contextData:           config.ContextData,
-		tools:                 config.Tools,
+		tools:                 append([]toolkit.Tool(nil), config.Tools...),
 		stream:                config.Stream,
 		markdown:              config.Markdown,
 		showToolsCall:         config.ShowToolsCall,
@@ -487,10 +484,7 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 		readChatHistory:         config.ReadChatHistory,
 		enableAgenticState:      config.EnableAgenticState,
 
-		// Initialize session state
-		messages:     []models.Message{},
-		runs:         []*storage.AgentRun{},
-		sessionState: make(map[string]interface{}),
+		shared: newAgentShared(config.MaxCachedSessions),
 
 		//knowledge
 		knowledge:             config.Knowledge,
@@ -521,14 +515,12 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 		parserModelPrompt:        config.ParserModelPrompt,
 
 		// Culture Manager
-		cultureManager:                 config.CultureManager,
-		enableAgenticCulture:           config.EnableAgenticCulture,
-		updateCulturalKnowledge:        config.UpdateCulturalKnowledge,
-		addCultureToContext:            config.AddCultureToContext,
-		skills:                         config.Skills,
-		learningManager:                config.LearningManager,
-		lastTurnByUser:                 make(map[string]struct{ userMsg, assistantMsg string }),
-		lastLearningRetrievedIDsByUser: make(map[string][]string),
+		cultureManager:          config.CultureManager,
+		enableAgenticCulture:    config.EnableAgenticCulture,
+		updateCulturalKnowledge: config.UpdateCulturalKnowledge,
+		addCultureToContext:     config.AddCultureToContext,
+		skills:                  config.Skills,
+		learningManager:         config.LearningManager,
 
 		parseResponse: config.ParseResponse,
 
@@ -574,6 +566,9 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 		enableUpdateKnowledgeTool:     config.EnableUpdateKnowledgeTool,
 		enableReadToolCallHistoryTool: config.EnableReadToolCallHistoryTool,
 	}
+
+	// The agent's own session is held for its lifetime, so it is never evicted.
+	agent.session, _ = agent.shared.sessions.acquire(sessionID, config.UserID)
 
 	// Wrap tools with hooks if configured
 	if len(config.ToolBeforeHooks) > 0 || len(config.ToolAfterHooks) > 0 || len(config.ToolGuardrails) > 0 || config.EnableChainTool {
@@ -661,8 +656,6 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 		return nil, fmt.Errorf("semantic compression is enabled but no semantic model or agent provided")
 	}
 
-	agent.activeRuns = make(map[string]context.CancelFunc)
-
 	if config.Compaction != nil {
 		compactor, err := compaction.New(*config.Compaction)
 		if err != nil {
@@ -685,7 +678,7 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 
 	// Load existing session if storage is provided
 	if agent.db != nil {
-		agent.loadSession()
+		agent.openSession()
 	}
 
 	return agent, nil
@@ -765,48 +758,34 @@ func (a *Agent) GetReadToolCallHistory() bool {
 // CancelRun attempts to cancel a running operation by its run ID
 // This implementation tracks active runs and uses context cancellation
 func (a *Agent) CancelRun(runID string) bool {
-	a.runMutex.Lock()
-	defer a.runMutex.Unlock()
+	a.shared.runMu.Lock()
+	defer a.shared.runMu.Unlock()
 
-	// Check if we have a cancellation function for this run ID
-	if cancelFunc, exists := a.activeRuns[runID]; exists {
-		// Cancel the run
-		cancelFunc()
-		delete(a.activeRuns, runID)
-		return true
+	active, exists := a.shared.activeRuns[runID]
+	if !exists {
+		return false
 	}
-
-	// Run ID not found in active runs
-	return false
+	active.cancel()
+	delete(a.shared.activeRuns, runID)
+	return true
 }
 
-// trackRun adds a run to the active runs tracking map
-func (a *Agent) trackRun(runID string) context.Context {
-	a.runMutex.Lock()
-	defer a.runMutex.Unlock()
-
-	// Create a new context with cancellation for this run
-	parent := a.ctx
-	if parent == nil {
-		parent = context.Background()
-	}
+// trackRun registers this run copy as active and returns its context and a
+// function that cancels the context and unregisters it.
+func (a *Agent) trackRun(runID string, parent context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(parent)
-	if a.activeRuns == nil {
-		a.activeRuns = make(map[string]context.CancelFunc)
-	}
-	a.activeRuns[runID] = cancel
-	return ctx
-}
-
-// untrackRun removes a run from the active runs tracking map
-func (a *Agent) untrackRun(runID string) {
-	a.runMutex.Lock()
-	defer a.runMutex.Unlock()
-
-	if cancelFunc, exists := a.activeRuns[runID]; exists {
-		// Call cancel to ensure any goroutines are notified
-		cancelFunc()
-		delete(a.activeRuns, runID)
+	active := &activeRun{agent: a, cancel: cancel}
+	a.shared.runMu.Lock()
+	a.shared.activeRuns[runID] = active
+	a.shared.runMu.Unlock()
+	return ctx, func() {
+		cancel()
+		a.shared.runMu.Lock()
+		// Another run may have registered the same ID meanwhile.
+		if a.shared.activeRuns[runID] == active {
+			delete(a.shared.activeRuns, runID)
+		}
+		a.shared.runMu.Unlock()
 	}
 }
 
@@ -829,12 +808,7 @@ func (a *Agent) GetSessionState() map[string]interface{} {
 		return nil
 	}
 
-	// Return a copy to prevent external modification
-	state := make(map[string]interface{})
-	for k, v := range a.sessionState {
-		state[k] = v
-	}
-	return state
+	return a.session.stateCopy()
 }
 
 // SetSessionState sets a value in the session state
@@ -843,7 +817,7 @@ func (a *Agent) SetSessionState(key string, value interface{}) error {
 		return fmt.Errorf("agentic state is not enabled")
 	}
 
-	a.sessionState[key] = value
+	a.session.updateState(func(state map[string]interface{}) { state[key] = value })
 
 	// Persist to database if configured
 	if err := a.saveSessionState(); err != nil {
@@ -859,8 +833,7 @@ func (a *Agent) GetSessionStateValue(key string) (interface{}, bool) {
 		return nil, false
 	}
 
-	val, ok := a.sessionState[key]
-	return val, ok
+	return a.session.stateValue(key)
 }
 
 // DeleteSessionState removes a key from the session state
@@ -869,7 +842,7 @@ func (a *Agent) DeleteSessionState(key string) error {
 		return fmt.Errorf("agentic state is not enabled")
 	}
 
-	delete(a.sessionState, key)
+	a.session.updateState(func(state map[string]interface{}) { delete(state, key) })
 
 	// Persist to database if configured
 	if err := a.saveSessionState(); err != nil {
@@ -885,7 +858,7 @@ func (a *Agent) ClearSessionState() error {
 		return fmt.Errorf("agentic state is not enabled")
 	}
 
-	a.sessionState = make(map[string]interface{})
+	a.session.updateState(func(state map[string]interface{}) { clear(state) })
 
 	// Persist to database if configured
 	if err := a.saveSessionState(); err != nil {
@@ -901,11 +874,20 @@ func (a *Agent) saveSessionState() error {
 	if a.db == nil || a.sessionID == "" || !a.enableAgenticState {
 		return nil
 	}
+	if a.session.isForeign() {
+		return fmt.Errorf("session %s belongs to another user", a.sessionID)
+	}
+
+	a.session.ioMu.Lock()
+	defer a.session.ioMu.Unlock()
 
 	// Load current session
-	session, err := a.db.ReadSession(a.ctx, a.sessionID)
+	session, err := a.readOrCreateSession()
 	if err != nil {
-		return fmt.Errorf("failed to read session: %w", err)
+		return err
+	}
+	if session.UserID == "" {
+		session.UserID = a.userID
 	}
 
 	// Ensure SessionData is initialized
@@ -914,7 +896,7 @@ func (a *Agent) saveSessionState() error {
 	}
 
 	// Store session state in session_data (matches Python implementation)
-	session.SessionData["session_state"] = a.sessionState
+	session.SessionData["session_state"] = a.session.stateCopy()
 	session.UpdatedAt = time.Now().Unix()
 
 	// Update session in database
@@ -1509,29 +1491,12 @@ func (a *Agent) unmarshalIntoSchema(jsonStr string) (interface{}, error) {
 // RunWithOptions is the new method with full options support
 func (a *Agent) RunWithOptions(input interface{}, opts ...interface{}) (models.RunResponse, error) {
 	options := applyRunOptions(opts)
-	return a.executeRun(options, func() (models.RunResponse, error) {
-		return a.runWithOptions(input, options)
+	return a.executeRun(nil, options, func(run *Agent) (models.RunResponse, error) {
+		return run.runWithOptions(input, options)
 	})
 }
 
 func (a *Agent) runWithOptions(input interface{}, options *RunOptions) (models.RunResponse, error) {
-
-	// Override agent settings with run options if provided
-	if options.SessionID != nil {
-		a.sessionID = *options.SessionID
-	}
-
-	if options.UserID != nil {
-		a.userID = *options.UserID
-	}
-
-	if options.DebugMode != nil {
-		a.debug = *options.DebugMode
-	}
-
-	if options.AddHistoryToContext != nil {
-		a.addHistoryToMessages = *options.AddHistoryToContext
-	}
 
 	// Merge session state if provided
 	sessionState := make(map[string]interface{})
@@ -1727,18 +1692,20 @@ func (a *Agent) runWithOptions(input interface{}, options *RunOptions) (models.R
 		}
 	}
 
+	// Last turn of the session (used for learning promotion on confirmations).
+	prevTurn := a.session.swapTurn(conversationTurn{userMsg: prompt, assistantMsg: resp.Content})
+
 	// Continuous learning: observe and optionally persist canonical learnings to the knowledge store.
 	if a.learningManager != nil && a.userID != "" {
 		if lm, ok := a.learningManager.(interface {
 			ObserveAndLearn(ctx context.Context, userID, userMsg, assistantMsg string, meta map[string]interface{}) error
 		}); ok {
-			prev := a.lastTurnByUser[a.userID]
 			meta := map[string]interface{}{
 				"session_id":             a.sessionID,
-				"previous_user_msg":      prev.userMsg,
-				"previous_assistant_msg": prev.assistantMsg,
+				"previous_user_msg":      prevTurn.userMsg,
+				"previous_assistant_msg": prevTurn.assistantMsg,
 			}
-			if ids := a.lastLearningRetrievedIDsByUser[a.userID]; len(ids) > 0 {
+			if ids := a.retrievedLearnings(); len(ids) > 0 {
 				meta["learning_retrieved_ids"] = ids
 				meta["learning_used"] = true
 			}
@@ -1748,32 +1715,15 @@ func (a *Agent) runWithOptions(input interface{}, options *RunOptions) (models.R
 			if err := lm.ObserveAndLearn(a.ctx, a.userID, prompt, resp.Content, meta); err != nil {
 				log.Printf("Warning: Learning observe failed: %v", err)
 			}
-			delete(a.lastLearningRetrievedIDsByUser, a.userID)
 		}
-	}
-
-	// Track last turn per user (used for learning promotion on confirmations).
-	if a.userID != "" {
-		a.lastTurnByUser[a.userID] = struct {
-			userMsg      string
-			assistantMsg string
-		}{userMsg: prompt, assistantMsg: resp.Content}
 	}
 
 	// Update message history for next interaction
 	if a.addHistoryToMessages {
-		a.messages = append(a.messages, models.Message{
-			Role:    "user",
-			Content: prompt,
-		})
-		a.messages = append(a.messages, models.Message{
-			Role:      "assistant",
-			Content:   resp.Content,
-			ToolCalls: resp.ToolCalls,
-		})
-
-		// Keep only recent messages based on history limit
-		a.trimHistory()
+		a.appendHistory(
+			models.Message{Role: models.TypeUserRole, Content: prompt},
+			models.Message{Role: models.TypeAssistantRole, Content: resp.Content, ToolCalls: resp.ToolCalls},
+		)
 	}
 
 	// Step 1: Parse response with ParserModel if configured
@@ -1827,8 +1777,8 @@ func (a *Agent) runWithOptions(input interface{}, options *RunOptions) (models.R
 // CancelRun while it executes.
 func (a *Agent) Run(input interface{}, opts ...interface{}) (models.RunResponse, error) {
 	options := applyRunOptions(opts)
-	return a.executeRun(options, func() (models.RunResponse, error) {
-		return a.run(input, options)
+	return a.executeRun(nil, options, func(run *Agent) (models.RunResponse, error) {
+		return run.run(input, options)
 	})
 }
 
@@ -1855,23 +1805,6 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 		if err := RunGuardrails(a.ctx, a.inputGuardrails, input); err != nil {
 			return models.RunResponse{}, fmt.Errorf("input validation failed: %w", err)
 		}
-	}
-
-	// Override agent settings with run options if provided
-	if options.SessionID != nil {
-		a.sessionID = *options.SessionID
-	}
-
-	if options.UserID != nil {
-		a.userID = *options.UserID
-	}
-
-	if options.DebugMode != nil {
-		a.debug = *options.DebugMode
-	}
-
-	if options.AddHistoryToContext != nil {
-		a.addHistoryToMessages = *options.AddHistoryToContext
 	}
 
 	// Merge session state if provided
@@ -2288,18 +2221,20 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 		}
 	}
 
+	// Last turn of the session (used for learning promotion on confirmations).
+	prevTurn := a.session.swapTurn(conversationTurn{userMsg: prompt, assistantMsg: resp.Content})
+
 	// Continuous learning: observe and optionally persist canonical learnings to the knowledge store.
 	if a.learningManager != nil && a.userID != "" {
 		if lm, ok := a.learningManager.(interface {
 			ObserveAndLearn(ctx context.Context, userID, userMsg, assistantMsg string, meta map[string]interface{}) error
 		}); ok {
-			prev := a.lastTurnByUser[a.userID]
 			meta := map[string]interface{}{
 				"session_id":             a.sessionID,
-				"previous_user_msg":      prev.userMsg,
-				"previous_assistant_msg": prev.assistantMsg,
+				"previous_user_msg":      prevTurn.userMsg,
+				"previous_assistant_msg": prevTurn.assistantMsg,
 			}
-			if ids := a.lastLearningRetrievedIDsByUser[a.userID]; len(ids) > 0 {
+			if ids := a.retrievedLearnings(); len(ids) > 0 {
 				meta["learning_retrieved_ids"] = ids
 				meta["learning_used"] = true
 			}
@@ -2309,32 +2244,15 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 			if err := lm.ObserveAndLearn(a.ctx, a.userID, prompt, resp.Content, meta); err != nil {
 				log.Printf("Warning: Learning observe failed: %v", err)
 			}
-			delete(a.lastLearningRetrievedIDsByUser, a.userID)
 		}
-	}
-
-	// Track last turn per user (used for learning promotion on confirmations).
-	if a.userID != "" {
-		a.lastTurnByUser[a.userID] = struct {
-			userMsg      string
-			assistantMsg string
-		}{userMsg: prompt, assistantMsg: resp.Content}
 	}
 
 	// Update message history for next interaction
 	if a.addHistoryToMessages {
-		a.messages = append(a.messages, models.Message{
-			Role:    "user",
-			Content: prompt,
-		})
-		a.messages = append(a.messages, models.Message{
-			Role:      "assistant",
-			Content:   resp.Content,
-			ToolCalls: resp.ToolCalls,
-		})
-
-		// Keep only recent messages based on history limit
-		a.trimHistory()
+		a.appendHistory(
+			models.Message{Role: models.TypeUserRole, Content: prompt},
+			models.Message{Role: models.TypeAssistantRole, Content: resp.Content, ToolCalls: resp.ToolCalls},
+		)
 	}
 
 	// Step 1: Parse response with ParserModel if configured
@@ -2401,14 +2319,17 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 }
 
 func (a *Agent) PrintResponse(prompt string, stream bool, markdown bool) {
-	a.stream = stream
-	a.markdown = markdown
+	run, release := a.fork(nil)
+	defer release()
+	run.openSession()
+	run.stream = stream
+	run.markdown = markdown
 	utils.SetMarkdownMode(markdown)
 	utils.PromptPanel(prompt)
 	if stream {
-		a.print_stream_response(prompt, markdown)
+		run.print_stream_response(prompt, markdown)
 	} else {
-		a.print_response(prompt, markdown)
+		run.print_response(prompt, markdown)
 	}
 }
 
@@ -2835,10 +2756,8 @@ func (a *Agent) prepareMessages(prompt string, knowledgeFilters map[string]inter
 				systemMessage += learningCtx
 				originalSystemMessage += learningCtx
 			}
-			if len(ids) > 0 {
-				a.lastLearningRetrievedIDsByUser[a.userID] = ids
-			} else {
-				delete(a.lastLearningRetrievedIDsByUser, a.userID)
+			if a.currentRun != nil {
+				a.currentRun.learningIDs = ids
 			}
 		} else if lm, ok := a.learningManager.(interface {
 			RetrieveContextWithFilters(ctx context.Context, userID, query string, filters map[string]interface{}) (string, error)
@@ -2850,7 +2769,6 @@ func (a *Agent) prepareMessages(prompt string, knowledgeFilters map[string]inter
 				systemMessage += learningCtx
 				originalSystemMessage += learningCtx
 			}
-			delete(a.lastLearningRetrievedIDsByUser, a.userID)
 		} else if lm, ok := a.learningManager.(interface {
 			RetrieveContext(ctx context.Context, userID, query string) (string, error)
 		}); ok {
@@ -2861,7 +2779,6 @@ func (a *Agent) prepareMessages(prompt string, knowledgeFilters map[string]inter
 				systemMessage += learningCtx
 				originalSystemMessage += learningCtx
 			}
-			delete(a.lastLearningRetrievedIDsByUser, a.userID)
 		}
 	}
 
@@ -3025,113 +2942,137 @@ func (a *Agent) prepareMessages(prompt string, knowledgeFilters map[string]inter
 	return messages
 }
 
-// loadSession loads existing session data from storage
+// loadSession loads the session's stored state and history on first use.
 func (a *Agent) loadSession() error {
 	if a.db == nil || a.sessionID == "" {
 		return nil
 	}
+	s := a.session
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	needHistory := a.addHistoryToMessages && !s.historyLoaded
+	if s.metaLoaded && !needHistory {
+		return nil
+	}
 
-	// Load session
-	session, err := a.db.ReadSession(a.ctx, a.sessionID)
+	session, err := a.readOrCreateSession()
 	if err != nil {
-		// Session doesn't exist, create new one
-		if err.Error() == "session not found" {
-			session = &storage.AgentSession{
-				Session: storage.Session{
-					SessionID:   a.sessionID,
-					UserID:      a.userID,
-					Memory:      make(map[string]interface{}),
-					SessionData: make(map[string]interface{}),
-					ExtraData:   make(map[string]interface{}),
-					CreatedAt:   time.Now().Unix(),
-					UpdatedAt:   time.Now().Unix(),
-				},
-				AgentID:   "default-agent",
-				AgentData: make(map[string]interface{}),
-			}
-			if err := a.db.CreateSession(a.ctx, session); err != nil {
-				return fmt.Errorf("failed to create session: %w", err)
-			}
-		} else {
-			return fmt.Errorf("failed to load session: %w", err)
-		}
+		return err
+	}
+	if session.UserID != "" && a.userID != "" && session.UserID != a.userID {
+		s.markForeign()
 	}
 
 	// Load session state from session_data if enable_agentic_state is enabled
-	if a.enableAgenticState && session != nil && session.SessionData != nil {
-		if sessionState, ok := session.SessionData["session_state"].(map[string]interface{}); ok {
-			// Merge loaded session state with in-memory state
-			for k, v := range sessionState {
-				a.sessionState[k] = v
+	if !s.metaLoaded {
+		if a.enableAgenticState && !s.isForeign() {
+			if stored, ok := session.SessionData["session_state"].(map[string]interface{}); ok {
+				// Merge loaded session state with in-memory state
+				s.updateState(func(state map[string]interface{}) {
+					for k, v := range stored {
+						state[k] = v
+					}
+				})
 			}
+		}
+		s.metaLoaded = true
+	}
+	if !needHistory {
+		return nil
+	}
+
+	runs, err := a.storedRuns()
+	if err != nil {
+		return fmt.Errorf("failed to load session runs: %w", err)
+	}
+
+	// Restore the compaction in force and drop the runs it folded, before
+	// the NumHistoryRuns window is applied.
+	anchorOffset := 0
+	var record *compaction.Record
+	if a.compactor != nil && !s.isForeign() {
+		record = compaction.RecordFromValue(session.SessionData[sessionDataCompactionKey])
+	}
+	if record != nil {
+		if idx := compaction.FindMessage(messagesFromRuns(runs), record.FirstKeptMessageID, 0); idx >= 0 {
+			var runIdx int
+			runIdx, anchorOffset = locateRunMessage(runs, idx)
+			runs = runs[runIdx:]
+		} else {
+			record = nil // anchor no longer resolves: fail open
 		}
 	}
 
-	// Load runs if history is enabled
-	if a.addHistoryToMessages {
-		runs, err := a.db.GetRunsForSession(a.ctx, a.sessionID)
-		if err != nil {
-			return fmt.Errorf("failed to load session runs: %w", err)
-		}
-
-		// Restore the compaction in force and drop the runs it folded, before
-		// the NumHistoryRuns window is applied.
-		// Replay runs in chronological order; not every backend returns them sorted.
-		sort.SliceStable(runs, func(i, j int) bool { return runs[i].CreatedAt.Before(runs[j].CreatedAt) })
-
-		anchorOffset := 0
-		a.loadCompaction(session)
-		if a.compactionRecord != nil {
-			a.runs = runs
-			a.buildMessageHistoryFromRuns()
-			if idx := compaction.FindMessage(a.messages, a.compactionRecord.FirstKeptMessageID, 0); idx >= 0 {
-				var runIdx int
-				runIdx, anchorOffset = locateRunMessage(runs, idx)
-				runs = runs[runIdx:]
-			} else {
-				a.compactionRecord = nil // anchor no longer resolves: fail open
-			}
-		}
-
-		// Keep only the most recent runs based on numHistoryRuns
-		if limit := a.historyRunLimit(); limit > 0 && len(runs) > limit {
-			runs = runs[len(runs)-limit:]
-			anchorOffset = 0
-		}
-
-		a.runs = runs
-
-		// Build message history from runs
-		a.buildMessageHistoryFromRuns()
-		if anchorOffset > 0 && anchorOffset <= len(a.messages) {
-			a.messages = a.messages[anchorOffset:]
-		}
+	// Keep only the most recent runs based on numHistoryRuns
+	if limit := a.historyRunLimit(); limit > 0 && len(runs) > limit {
+		runs = runs[len(runs)-limit:]
+		anchorOffset = 0
 	}
 
+	messages := messagesFromRuns(runs)
+	if anchorOffset > 0 && anchorOffset <= len(messages) {
+		messages = messages[anchorOffset:]
+	}
+	s.setHistory(runs, messages, record)
+	s.historyLoaded = true
 	return nil
 }
 
-// buildMessageHistoryFromRuns reconstructs message history from stored runs
-func (a *Agent) buildMessageHistoryFromRuns() {
-	a.messages = []models.Message{}
-
-	for _, run := range a.runs {
-		// Add user message
-		if run.UserMessage != "" {
-			a.messages = append(a.messages, models.Message{
-				Role:    "user",
-				Content: run.UserMessage,
-			})
+// readOrCreateSession returns the stored session, creating it when missing.
+func (a *Agent) readOrCreateSession() (*storage.AgentSession, error) {
+	session, err := a.db.ReadSession(a.ctx, a.sessionID)
+	if err != nil && !isSessionNotFound(err) {
+		return nil, fmt.Errorf("failed to load session: %w", err)
+	}
+	if err == nil && session != nil {
+		return session, nil
+	}
+	session = storage.NewAgentSession(a.sessionID, a.userID, "default-agent")
+	if cerr := a.db.CreateSession(a.ctx, session); cerr != nil {
+		// Another process may have created it first.
+		if existing, rerr := a.db.ReadSession(a.ctx, a.sessionID); rerr == nil && existing != nil {
+			return existing, nil
 		}
+		return nil, fmt.Errorf("failed to create session: %w", cerr)
+	}
+	return session, nil
+}
 
-		// Add assistant response
-		if run.AgentMessage != "" {
-			a.messages = append(a.messages, models.Message{
-				Role:    "assistant",
-				Content: run.AgentMessage,
-			})
+// isSessionNotFound reports whether a backend error means a missing session.
+func isSessionNotFound(err error) bool {
+	return errors.Is(err, sql.ErrNoRows) || strings.Contains(err.Error(), "session not found")
+}
+
+// storedRuns returns the session's runs in chronological order, leaving out
+// those of other users.
+func (a *Agent) storedRuns() ([]*storage.AgentRun, error) {
+	all, err := a.db.GetRunsForSession(a.ctx, a.sessionID)
+	if err != nil {
+		return nil, err
+	}
+	runs := make([]*storage.AgentRun, 0, len(all))
+	for _, run := range all {
+		if a.userID == "" || run.UserID == "" || run.UserID == a.userID {
+			runs = append(runs, run)
 		}
 	}
+	// Not every backend returns them sorted.
+	sort.SliceStable(runs, func(i, j int) bool { return runs[i].CreatedAt.Before(runs[j].CreatedAt) })
+	return runs, nil
+}
+
+// messagesFromRuns reconstructs message history from stored runs
+func messagesFromRuns(runs []*storage.AgentRun) []models.Message {
+	messages := []models.Message{}
+	for _, run := range runs {
+		if run.UserMessage != "" {
+			messages = append(messages, models.Message{Role: models.TypeUserRole, Content: run.UserMessage})
+		}
+		if run.AgentMessage != "" {
+			messages = append(messages, models.Message{Role: models.TypeAssistantRole, Content: run.AgentMessage})
+		}
+	}
+	return messages
 }
 
 // saveRun saves a completed run to storage
@@ -3167,13 +3108,8 @@ func (a *Agent) saveRun(userMessage, agentResponse string, messages []models.Mes
 		return fmt.Errorf("failed to save run: %w", err)
 	}
 
-	// Add to local runs list
-	a.runs = append(a.runs, run)
-
 	// Keep only the most recent runs in memory
-	if limit := a.historyRunLimit(); limit > 0 && len(a.runs) > limit {
-		a.runs = a.runs[len(a.runs)-limit:]
-	}
+	a.session.addRun(run, a.historyRunLimit())
 
 	return nil
 }
@@ -3199,10 +3135,11 @@ func (a *Agent) processMemories(userMessage, agentResponse string) error {
 	if a.enableSessionSummaries && a.userID != "" && a.sessionID != "" {
 		// Check if we need to create/update session summary
 		// This could be done periodically or based on number of interactions
-		runCount := len(a.runs)
+		runs := a.session.runsCopy()
+		runCount := len(runs)
 		if runCount > 0 && runCount%5 == 0 { // Summarize every 5 interactions
 			conversation := []map[string]interface{}{}
-			for _, run := range a.runs {
+			for _, run := range runs {
 				if run.UserMessage != "" {
 					conversation = append(conversation, map[string]interface{}{
 						"role":    "user",
@@ -3613,7 +3550,8 @@ func (a *Agent) executeChainFromTool(executedTool toolkit.Tool, result interface
 	return finalResult, nil
 }
 
-// AddTool adds a new tool to the agent dynamically at runtime
+// AddTool adds a new tool to the agent dynamically at runtime. Runs already in
+// progress keep the tools they started with.
 func (a *Agent) AddTool(tool toolkit.Tool) error {
 	if tool == nil {
 		return fmt.Errorf("tool cannot be nil")
@@ -3623,9 +3561,14 @@ func (a *Agent) AddTool(tool toolkit.Tool) error {
 		return fmt.Errorf("tool name cannot be empty")
 	}
 
+	a.shared.configMu.Lock()
+	defer a.shared.configMu.Unlock()
+
 	// Check if tool already exists
-	if a.GetToolByName(tool.GetName()) != nil {
-		return fmt.Errorf("tool with name '%s' already exists", tool.GetName())
+	for _, t := range a.tools {
+		if t.GetName() == tool.GetName() {
+			return fmt.Errorf("tool with name '%s' already exists", tool.GetName())
+		}
 	}
 
 	a.tools = append(a.tools, a.wrapHITLTool(tool))
@@ -3638,6 +3581,8 @@ func (a *Agent) RemoveTool(toolName string) error {
 		return fmt.Errorf("tool name cannot be empty")
 	}
 
+	a.shared.configMu.Lock()
+	defer a.shared.configMu.Unlock()
 	for i, tool := range a.tools {
 		if tool.GetName() == toolName {
 			a.tools = append(a.tools[:i], a.tools[i+1:]...)
@@ -3650,7 +3595,9 @@ func (a *Agent) RemoveTool(toolName string) error {
 
 // GetTools returns all tools currently in the agent
 func (a *Agent) GetTools() []toolkit.Tool {
-	return a.tools
+	a.shared.configMu.RLock()
+	defer a.shared.configMu.RUnlock()
+	return append([]toolkit.Tool(nil), a.tools...)
 }
 
 // GetToolByName retrieves a specific tool by its name
@@ -3659,7 +3606,7 @@ func (a *Agent) GetToolByName(name string) toolkit.Tool {
 		return nil
 	}
 
-	for _, tool := range a.tools {
+	for _, tool := range a.GetTools() {
 		if tool.GetName() == name {
 			return tool
 		}

@@ -202,3 +202,21 @@ func WrapAll(tools []toolkit.Tool, store *ResultStore, scope ScopeFunc) []toolki
 	}
 	return out
 }
+
+// Rebind returns a copy of a tool built by Wrap or NewTools for store, using
+// another scope. inner maps the wrapped tool. ok is false for any other tool.
+func Rebind(t toolkit.Tool, store *ResultStore, scope ScopeFunc, inner func(toolkit.Tool) toolkit.Tool) (toolkit.Tool, bool) {
+	switch v := t.(type) {
+	case *OffloadingTool:
+		if v.store == store {
+			return Wrap(inner(v.Tool), store, scope), true
+		}
+	case *Tools:
+		if v.store == store {
+			c := NewTools(store, scope)
+			c.Toolkit = *v.Toolkit.WithMethodsOf(&c.Toolkit)
+			return c, true
+		}
+	}
+	return t, false
+}
