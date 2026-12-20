@@ -111,6 +111,17 @@ type Config struct {
 	// reach the server. Files are read once, by New; changes need a new server.
 	Skills *skill.Skills
 
+	// DisableElicitation returns every paused run as PAUSED, for continue_run.
+	// By default, when the client supports elicitation, its user is asked to
+	// confirm the tool call or to fill in the input, and the run continues in the
+	// same call. Pauses that need an approval record or an external result are
+	// never asked about.
+	//
+	// Clients on MCP 2026-07-28 answer in a new request, which must reach the
+	// process that asked: disable this behind a load balancer without sticky
+	// sessions.
+	DisableElicitation bool
+
 	// ResultMode is "trimmed" (default) or "full".
 	ResultMode string
 
