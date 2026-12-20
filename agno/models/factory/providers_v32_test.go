@@ -26,6 +26,7 @@ func TestV32ProvidersBuild(t *testing.T) {
 		{"langdb:gpt-4o", "gpt-4o"},
 		{"llama-cpp:local", "local"},
 		{"llama_cpp:local", "local"},
+		{"llamafile:local", "local"},
 		{"llmman:qwen3", "qwen3"},
 		{"lmstudio:qwen2.5", "qwen2.5"},
 		{"minimax:MiniMax-M3", "MiniMax-M3"},

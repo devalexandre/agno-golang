@@ -83,6 +83,7 @@ Implemented providers:
 - Together AI
 - DashScope
 - vLLM
+- llamafile
 
 Quick Ollama example:
 
