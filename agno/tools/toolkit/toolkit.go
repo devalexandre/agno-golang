@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // NewToolkit initializes a new empty Toolkit.
@@ -299,14 +301,43 @@ func (tk *Toolkit) Execute(methodName string, input json.RawMessage) (interface{
 		}
 	}
 
-	// Check cache
+	var result interface{}
+	var errResult error
 	if tk.Cache.Enabled {
 		key := tk.cacheKey(methodName, input)
-		if result, err, found := tk.getCached(key); found {
-			return result, err
+		if cached, err, found := tk.getCached(key); found {
+			return cached, err
 		}
+		// Identical calls made at the same time, by tools running in
+		// parallel or by the members of an async team, run once and share
+		// the result, as the cache would have shared it.
+		result, errResult, _ = calls.Do(fmt.Sprintf("%p/%s", tk.cache, key), func() (interface{}, error) {
+			r, err := tk.call(methodName, method, input)
+			tk.setCache(key, r, err)
+			return r, err
+		})
+	} else {
+		result, errResult = tk.call(methodName, method, input)
 	}
 
+	// Run method-level post-hooks
+	for _, hook := range method.PostHooks {
+		hook(methodName, input, result, errResult)
+	}
+
+	// Run toolkit-level post-hooks
+	for _, hook := range tk.postHooks {
+		hook(methodName, input, result, errResult)
+	}
+
+	return result, errResult
+}
+
+// calls runs identical cached calls in flight once.
+var calls singleflight.Group
+
+// call decodes the input and calls the method.
+func (tk *Toolkit) call(methodName string, method Method, input json.RawMessage) (interface{}, error) {
 	// Parse JSON to intermediate map
 	var argsMap map[string]interface{}
 	if err := json.Unmarshal(input, &argsMap); err != nil {
@@ -369,23 +400,8 @@ func (tk *Toolkit) Execute(methodName string, input json.RawMessage) (interface{
 		errResult = resultValues[1].Interface().(error)
 	}
 
-	// Store in cache
-	if tk.Cache.Enabled {
-		key := tk.cacheKey(methodName, input)
-		tk.setCache(key, result, errResult)
-	}
-
-	// Run method-level post-hooks
-	for _, hook := range method.PostHooks {
-		hook(methodName, input, result, errResult)
-	}
-
-	// Run toolkit-level post-hooks
-	for _, hook := range tk.postHooks {
-		hook(methodName, input, result, errResult)
-	}
-
 	return result, errResult
+
 }
 
 var (

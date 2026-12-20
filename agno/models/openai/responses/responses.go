@@ -900,8 +900,13 @@ func (r *Responses) run(ctx context.Context, messages []models.Message, options 
 
 		allToolCalls = append(allToolCalls, turn.toolCalls...)
 		outputs := make([]interface{}, 0, len(turn.toolCalls))
-		for _, tc := range turn.toolCalls {
-			result, errStr := executeTool(byName, tc)
+		type answer struct{ result, errStr string }
+		answers := toolkit.RunCalls(len(turn.toolCalls), call.ParallelToolCalls, func(i int) answer {
+			result, errStr := executeTool(byName, turn.toolCalls[i])
+			return answer{result, errStr}
+		})
+		for i, tc := range turn.toolCalls {
+			result, errStr := answers[i].result, answers[i].errStr
 			toolResults = append(toolResults, models.ToolResult{
 				ToolName:  tc.Function.Name,
 				ToolInput: tc.Function.Arguments,
@@ -940,7 +945,7 @@ func executeTool(byName map[string]toolkit.Tool, tc tools.ToolCall) (string, str
 	if strings.TrimSpace(args) == "" {
 		args = "{}"
 	}
-	res, err := tk.Execute(tc.Function.Name, json.RawMessage(args))
+	res, err := toolkit.SafeExecute(tk, tc.Function.Name, json.RawMessage(args))
 	if err != nil {
 		return fmt.Sprintf("Error executing tool: %v", err), err.Error()
 	}

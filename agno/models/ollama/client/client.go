@@ -107,95 +107,9 @@ func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Mes
 			if len(resp.Message.ToolCalls) == 0 {
 				return nil
 			}
-
-			// Add assistant message with tool calls first
-			responseTools = append(responseTools, api.Message{
-				Role:      resp.Message.Role,
-				Content:   resp.Message.Content,
-				ToolCalls: resp.Message.ToolCalls,
-			})
-
-			// Process each tool call and add their responses
-			for _, tc := range resp.Message.ToolCalls {
-				if tool, ok := maptools[tc.Function.Name]; ok {
-					args := tc.Function.Arguments
-
-					if showToolsCall != nil && showToolsCall.(bool) {
-						// Tool call start panel
-						startTool := fmt.Sprintf("🚀 Running tool %s with args:", tc.Function.Name)
-						utils.ToolCallPanel(startTool)
-						argsJsonPanel, _ := json.MarshalIndent(args, "", "  ")
-						utils.ToolCallPanel(string(argsJsonPanel))
-					}
-
-					// Convert back to JSON
-					argsJSON, err := json.Marshal(args)
-					if err != nil {
-						return fmt.Errorf("error converting arguments to JSON: %v", err)
-					}
-
-					// Execute the tool with the corrected arguments
-					resTool, err := tool.Execute(tc.Function.Name, argsJSON)
-
-					// Capture tool result for returning to caller
-					toolResult := models.ToolResult{
-						ToolName:  tc.Function.Name,
-						ToolInput: string(argsJSON),
-						Result:    resTool,
-					}
-					if err != nil {
-						// A failed or refused tool call goes back to the model as
-						// the tool's answer, so it can explain or try another way.
-						toolResult.Error = err.Error()
-						toolResults = append(toolResults, toolResult)
-						responseTools = append(responseTools, api.Message{
-							Role:    "tool",
-							Content: "error: " + err.Error(),
-						})
-						continue
-					}
-					toolResults = append(toolResults, toolResult)
-
-					// Tool call completion panel
-					if showToolsCall != nil && showToolsCall.(bool) {
-						endTool := fmt.Sprintf("✅ Tool %s finished", tc.Function.Name)
-						utils.ToolCallPanel(endTool)
-					}
-
-					// Convert tool result to string
-					var toolResultStr string
-					switch result := resTool.(type) {
-					case string:
-						toolResultStr = result
-					case map[string]interface{}:
-						// Convert map to JSON
-						resultJSON, err := json.Marshal(result)
-						if err != nil {
-							return fmt.Errorf("error converting tool result to JSON: %w", err)
-						}
-						toolResultStr = string(resultJSON)
-					default:
-						// Try to convert any other type to JSON
-						resultJSON, err := json.Marshal(result)
-						if err != nil {
-							return fmt.Errorf("error converting tool result to JSON: %w", err)
-						}
-						toolResultStr = string(resultJSON)
-					}
-
-					// Add tool response
-					responseTools = append(responseTools, api.Message{
-						Role:    "tool",
-						Content: toolResultStr,
-					})
-				} else {
-					responseTools = append(responseTools, api.Message{
-						Role:    "tool",
-						Content: "error: unknown tool " + tc.Function.Name,
-					})
-				}
-			}
-
+			var results []models.ToolResult
+			responseTools, results = runTools(resp.Message, maptools, showToolsCall == true, callOptions.ParallelToolCalls)
+			toolResults = append(toolResults, results...)
 			return nil
 		})
 		if err != nil {
@@ -331,95 +245,126 @@ func (c *Client) StreamChatCompletion(ctx context.Context, messages []models.Mes
 	opts["ToolCall"] = nil
 	req.Options = opts
 
-	if len(_tools) > 0 {
-		var responseTools []api.Message
-
-		err = c.api.Chat(ctx, req, func(resp api.ChatResponse) error {
-			if resp.Done {
-				return nil
+	// The reasoning of thinking models arrives apart from the answer: it is
+	// streamed inside <think> tags, as models that write it inline do, so the
+	// reader can show it apart. Without it, a model that spends its tokens on
+	// reasoning streams nothing at all. Only the reasoning before the first
+	// words of the answer is shown as thinking.
+	thinking, answered := false, false
+	send := func(text string) error { return callOptions.StreamingFunc(ctx, []byte(text)) }
+	stream := func(msg api.Message) error {
+		if t := msg.Thinking; t != "" && !answered {
+			if !thinking {
+				thinking = true
+				t = "<think>" + t
 			}
-			// Process each tool call
-			for _, tc := range resp.Message.ToolCalls {
-				if tool, ok := maptools[tc.Function.Name]; ok {
-					args := tc.Function.Arguments
-
-					if showToolsCall != nil && showToolsCall.(bool) {
-						// Tool call start panel
-						argsJsonPanel, _ := json.MarshalIndent(args, "", "  ")
-						startTool := fmt.Sprintf("🚀 Running tool %s with args:", tc.Function.Name)
-						utils.ToolCallPanel(startTool)
-						utils.ToolCallPanel(string(argsJsonPanel))
-					}
-
-					// Convert back to JSON
-					argsJSON, err := json.Marshal(args)
-					if err != nil {
-						return fmt.Errorf("error converting arguments to JSON: %w", err)
-					}
-
-					// Execute the tool with the corrected arguments
-					resTool, err := tool.Execute(tc.Function.Name, argsJSON)
-					if err != nil {
-						return fmt.Errorf("error executing tool %s: %w", tc.Function.Name, err)
-					}
-
-					// Tool call completion panel
-					if showToolsCall != nil && showToolsCall.(bool) {
-						endTool := fmt.Sprintf("✅ Tool %s finished", tc.Function.Name)
-						utils.ToolCallPanel(endTool)
-					}
-
-					// Convert tool result to string
-					var toolResultStr string
-					switch result := resTool.(type) {
-					case string:
-						toolResultStr = result
-					case map[string]interface{}:
-						// Convert map to JSON
-						resultJSON, err := json.Marshal(result)
-						if err != nil {
-							return fmt.Errorf("error converting tool result to JSON: %w", err)
-						}
-						toolResultStr = string(resultJSON)
-					default:
-						// Try to convert any other type to JSON
-						resultJSON, err := json.Marshal(result)
-						if err != nil {
-							return fmt.Errorf("error converting tool result to JSON: %w", err)
-						}
-						toolResultStr = string(resultJSON)
-					}
-
-					// Convert tool response to JSON
-					// Add tool response to the response list
-					responseTools = append(responseTools, api.Message{
-						Role:    "tool",
-						Content: toolResultStr,
-					})
-
-					req.Messages = append(req.Messages, responseTools...)
-				}
+			if err := send(t); err != nil {
+				return err
 			}
-
-			return nil
-		})
-
-		if err != nil {
-			return err
 		}
-	}
-
-	err = c.api.Chat(ctx, req, func(resp api.ChatResponse) error {
-		if resp.Message.Content != "" {
-			if err := callOptions.StreamingFunc(ctx, []byte(resp.Message.Content)); err != nil {
+		if text := msg.Content; text != "" {
+			if thinking {
+				thinking = false
+				text = "</think>" + text
+			}
+			answered = true
+			if err := send(text); err != nil {
 				return err
 			}
 		}
 		return nil
+	}
+
+	// The model may need several rounds of tool calls before it answers. The
+	// text of every round streams as it is written; the tool calls of a round
+	// go back to the model with their results, as the non-streaming call does.
+	for round := 0; ; round++ {
+		var turn api.Message
+		err = c.api.Chat(ctx, req, func(resp api.ChatResponse) error {
+			turn.Content += resp.Message.Content
+			turn.ToolCalls = append(turn.ToolCalls, resp.Message.ToolCalls...)
+			return stream(resp.Message)
+		})
+		if err != nil {
+			return err
+		}
+		if len(turn.ToolCalls) == 0 {
+			break
+		}
+		answer, _ := runTools(turn, maptools, showToolsCall == true, callOptions.ParallelToolCalls)
+		req.Messages = append(req.Messages, answer...)
+		if round+1 >= maxToolRounds {
+			// One last request without tools forces a text answer.
+			req.Tools = nil
+		}
+	}
+	if thinking {
+		return send("</think>")
+	}
+	return nil
+}
+
+// runTools runs the tool calls of an assistant message, at the same time when
+// parallel. It returns the messages that go back to the model, the assistant
+// message with its calls and then one tool message for each call in the order
+// of the calls, and what each tool returned. A failed, refused, unknown or
+// panicking tool answers with its error, so the model can explain it or try
+// another way.
+func runTools(msg api.Message, tools map[string]toolkit.Tool, show, parallel bool) ([]api.Message, []models.ToolResult) {
+	type answer struct {
+		msg    api.Message
+		result *models.ToolResult
+	}
+	answers := toolkit.RunCalls(len(msg.ToolCalls), parallel, func(i int) answer {
+		tc := msg.ToolCalls[i]
+		name := tc.Function.Name
+		reply := func(content string, result *models.ToolResult) answer {
+			return answer{api.Message{Role: "tool", Content: content, ToolName: name, ToolCallID: tc.ID}, result}
+		}
+		tool, ok := tools[name]
+		if !ok {
+			return reply("error: unknown tool "+name, nil)
+		}
+		args, err := json.Marshal(tc.Function.Arguments)
+		if err != nil {
+			return reply("error: "+err.Error(), nil)
+		}
+		if show {
+			pretty, _ := json.MarshalIndent(tc.Function.Arguments, "", "  ")
+			utils.ToolCallPanel(fmt.Sprintf("🚀 Running tool %s with args:\n%s", name, pretty))
+		}
+		res, err := toolkit.SafeExecute(tool, name, args)
+		result := &models.ToolResult{ToolName: name, ToolInput: string(args), Result: res}
+		if err != nil {
+			result.Error = err.Error()
+			return reply("error: "+err.Error(), result)
+		}
+		if show {
+			utils.ToolCallPanel(fmt.Sprintf("✅ Tool %s finished", name))
+		}
+		return reply(toolText(res), result)
 	})
+	out := []api.Message{{Role: "assistant", Content: msg.Content, ToolCalls: msg.ToolCalls}}
+	var results []models.ToolResult
+	for _, a := range answers {
+		out = append(out, a.msg)
+		if a.result != nil {
+			results = append(results, *a.result)
+		}
+	}
+	return out, results
+}
 
-	return err
-
+// toolText is what the model reads of a tool's result.
+func toolText(res interface{}) string {
+	if text, ok := res.(string); ok {
+		return text
+	}
+	data, err := json.Marshal(res)
+	if err != nil {
+		return fmt.Sprint(res)
+	}
+	return string(data)
 }
 
 func stopSentence(text string) bool {

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"log"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/devalexandre/agno-golang/agno/approval"
@@ -32,22 +34,26 @@ import (
 )
 
 type AgentConfig struct {
-	Context        context.Context
-	Model          models.AgnoModelInterface
-	ModelOptions   []models.Option // Extra options passed to Model.Invoke/InvokeStream
-	Name           string
-	Role           string
-	Description    string
-	Goal           string
-	Instructions   string
-	ContextData    map[string]interface{}
-	ExpectedOutput string
-	Tools          []toolkit.Tool
-	Stream         bool
-	Markdown       bool
-	ShowToolsCall  bool
-	ShowSkillCall  bool
-	Debug          bool
+	Context      context.Context
+	Model        models.AgnoModelInterface
+	ModelOptions []models.Option // Extra options passed to Model.Invoke/InvokeStream
+	// ParallelToolCalls runs the tool calls the model makes in one turn at the
+	// same time, each in its own goroutine. The tools must be safe for
+	// concurrent use. See models.WithParallelToolCalls.
+	ParallelToolCalls bool
+	Name              string
+	Role              string
+	Description       string
+	Goal              string
+	Instructions      string
+	ContextData       map[string]interface{}
+	ExpectedOutput    string
+	Tools             []toolkit.Tool
+	Stream            bool
+	Markdown          bool
+	ShowToolsCall     bool
+	ShowSkillCall     bool
+	Debug             bool
 	//--- ChainTool Configuration ---
 	// Enable ChainTool mode: Agent calls 1 tool, result propagates through all others
 	EnableChainTool bool
@@ -450,7 +456,7 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 	agent := &Agent{
 		ctx:                   config.Context,
 		model:                 config.Model,
-		modelOptions:          config.ModelOptions,
+		modelOptions:          withParallelTools(config.ModelOptions, config.ParallelToolCalls),
 		name:                  config.Name,
 		role:                  config.Role,
 		description:           config.Description,
@@ -1231,57 +1237,7 @@ func (a *Agent) parseOutputWithSchema(response string) (interface{}, error) {
 		fmt.Printf("===========================\n\n")
 	}
 
-	// Get schema type
-	schemaType := reflect.TypeOf(a.outputSchema)
-	isPointer := schemaType.Kind() == reflect.Ptr
-
-	if isPointer {
-		schemaType = schemaType.Elem()
-	}
-
-	// Handle slice types differently
-	if schemaType.Kind() == reflect.Slice {
-		var result interface{}
-
-		if isPointer {
-			// If outputSchema is a pointer, unmarshal directly into it
-			if err := json.Unmarshal([]byte(cleaned), a.outputSchema); err != nil {
-				preview := truncateString(cleaned, 500)
-				return nil, fmt.Errorf("failed to parse response into output schema (slice): %w\nResponse preview: %s", err, preview)
-			}
-			result = a.outputSchema
-		} else {
-			// For slices without pointer, create a new slice
-			result = reflect.New(schemaType).Interface()
-			if err := json.Unmarshal([]byte(cleaned), result); err != nil {
-				preview := truncateString(cleaned, 500)
-				return nil, fmt.Errorf("failed to parse response into output schema (slice): %w\nResponse preview: %s", err, preview)
-			}
-		}
-
-		return result, nil
-	}
-
-	// For structs
-	var result interface{}
-
-	if isPointer {
-		// If outputSchema is a pointer, unmarshal directly into it
-		if err := json.Unmarshal([]byte(cleaned), a.outputSchema); err != nil {
-			preview := truncateString(cleaned, 500)
-			return nil, fmt.Errorf("failed to parse response into output schema: %w\nResponse preview: %s", err, preview)
-		}
-		result = a.outputSchema
-	} else {
-		// For structs without pointer, create a new instance
-		result = reflect.New(schemaType).Interface()
-		if err := json.Unmarshal([]byte(cleaned), result); err != nil {
-			preview := truncateString(cleaned, 500)
-			return nil, fmt.Errorf("failed to parse response into output schema: %w\nResponse preview: %s", err, preview)
-		}
-	}
-
-	return result, nil
+	return a.decodeOutput([]byte(cleaned), "failed to parse response into output schema")
 }
 
 // ApplyOutputFormatting applies output formatting using OutputModel if configured
@@ -1448,53 +1404,7 @@ CRITICAL RULES:
 
 // unmarshalIntoSchema unmarshals JSON string into the output schema struct
 func (a *Agent) unmarshalIntoSchema(jsonStr string) (interface{}, error) {
-	// Get schema type
-	schemaType := reflect.TypeOf(a.outputSchema)
-	isPointer := schemaType.Kind() == reflect.Ptr
-
-	if isPointer {
-		schemaType = schemaType.Elem()
-	}
-
-	// Handle slice types
-	if schemaType.Kind() == reflect.Slice {
-		var result interface{}
-
-		if isPointer {
-			if err := json.Unmarshal([]byte(jsonStr), a.outputSchema); err != nil {
-				preview := truncateString(jsonStr, 500)
-				return nil, fmt.Errorf("failed to parse output model response (slice): %w\nResponse preview: %s", err, preview)
-			}
-			result = a.outputSchema
-		} else {
-			result = reflect.New(schemaType).Interface()
-			if err := json.Unmarshal([]byte(jsonStr), result); err != nil {
-				preview := truncateString(jsonStr, 500)
-				return nil, fmt.Errorf("failed to parse output model response (slice): %w\nResponse preview: %s", err, preview)
-			}
-		}
-
-		return result, nil
-	}
-
-	// Handle struct types
-	var result interface{}
-
-	if isPointer {
-		if err := json.Unmarshal([]byte(jsonStr), a.outputSchema); err != nil {
-			preview := truncateString(jsonStr, 500)
-			return nil, fmt.Errorf("failed to parse output model response: %w\nResponse preview: %s", err, preview)
-		}
-		result = a.outputSchema
-	} else {
-		result = reflect.New(schemaType).Interface()
-		if err := json.Unmarshal([]byte(jsonStr), result); err != nil {
-			preview := truncateString(jsonStr, 500)
-			return nil, fmt.Errorf("failed to parse output model response: %w\nResponse preview: %s", err, preview)
-		}
-	}
-
-	return result, nil
+	return a.decodeOutput([]byte(jsonStr), "failed to parse output model response")
 }
 
 // RunWithOptions is equivalent to Run.
@@ -2130,137 +2040,14 @@ func (a *Agent) print_stream_response(prompt string, markdown bool) {
 
 	messages := a.prepareMessages(prompt, nil)
 	contentChan := utils.StartSimplePanel(nil, start, markdown)
-
-	// Response
-	fullResponse := ""
-	var streamBuffer string // buffer for response streaming
-	showResponse := false
-	parseBuffer := ""
-	inThink := false
-	seenThink := false
-	var thinkAccumulator strings.Builder
-
-	flushResponse := func(s string) {
-		if s == "" {
-			return
-		}
-		streamBuffer += s
-
-		shouldFlush := false
-		if strings.Contains(streamBuffer, ".") ||
-			strings.Contains(streamBuffer, "!") ||
-			strings.Contains(streamBuffer, "?") {
-			shouldFlush = true
-		}
-		if len(streamBuffer) > 50 {
-			shouldFlush = true
-		}
-
-		if shouldFlush {
-			contentChan <- utils.ContentUpdateMsg{
-				PanelName: utils.MessageResponse,
-				Content:   streamBuffer,
-				Replace:   false,
-			}
-			streamBuffer = ""
-		}
-	}
+	live := utils.NewLiveWriter(contentChan)
+	var fullResponse strings.Builder
 
 	callOptions := []models.Option{
 		models.WithTools(a.tools),
 		models.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
-			if !showResponse {
-				showResponse = true
-			}
-
-			chunkStr := string(chunk)
-			fullResponse += chunkStr
-			parseBuffer += chunkStr
-
-			const (
-				startTag = "<think>"
-				endTag   = "</think>"
-			)
-
-			for {
-				if !seenThink {
-					startIdx := strings.Index(parseBuffer, startTag)
-					if startIdx == -1 {
-						// No <think> yet: stream most of the buffer (keep small tail for partial tag)
-						keep := len(startTag) - 1
-						if keep < 0 {
-							keep = 0
-						}
-						if len(parseBuffer) > keep {
-							flushResponse(parseBuffer[:len(parseBuffer)-keep])
-							parseBuffer = parseBuffer[len(parseBuffer)-keep:]
-						}
-						break
-					}
-
-					// Stream anything before <think>
-					flushResponse(parseBuffer[:startIdx])
-					parseBuffer = parseBuffer[startIdx+len(startTag):]
-					seenThink = true
-					inThink = true
-					thinkAccumulator.Reset()
-					contentChan <- utils.ContentUpdateMsg{
-						PanelName: utils.MessageThinking,
-						Content:   "",
-						Replace:   true,
-					}
-				}
-
-				if inThink {
-					endIdx := strings.Index(parseBuffer, endTag)
-					if endIdx == -1 {
-						// Accumulate most of think buffer (keep tail for partial end tag)
-						keep := len(endTag) - 1
-						if keep < 0 {
-							keep = 0
-						}
-						if len(parseBuffer) > keep {
-							thinkChunk := parseBuffer[:len(parseBuffer)-keep]
-							thinkAccumulator.WriteString(thinkChunk)
-							contentChan <- utils.ContentUpdateMsg{
-								PanelName: utils.MessageThinking,
-								Content:   thinkChunk,
-								Replace:   false,
-							}
-							parseBuffer = parseBuffer[len(parseBuffer)-keep:]
-						}
-						break
-					}
-
-					thinkChunk := parseBuffer[:endIdx]
-					thinkAccumulator.WriteString(thinkChunk)
-					if thinkChunk != "" {
-						contentChan <- utils.ContentUpdateMsg{
-							PanelName: utils.MessageThinking,
-							Content:   thinkChunk,
-							Replace:   false,
-						}
-					}
-					parseBuffer = parseBuffer[endIdx+len(endTag):]
-					inThink = false
-					contentChan <- utils.ContentUpdateMsg{
-						PanelName: utils.MessageThinking,
-						Content:   "",
-						Replace:   false,
-						Finalize:  true,
-					}
-				}
-
-				// After think ends, everything else is answer
-				if seenThink && !inThink {
-					if parseBuffer != "" {
-						flushResponse(parseBuffer)
-						parseBuffer = ""
-					}
-					break
-				}
-			}
-
+			fullResponse.Write(chunk)
+			live.Write(string(chunk))
 			return nil
 		}),
 	}
@@ -2269,56 +2056,14 @@ func (a *Agent) print_stream_response(prompt string, markdown bool) {
 	}
 
 	err := a.model.InvokeStream(a.ctx, messages, callOptions...)
+	live.End()
+	// Wait until the panel is on the screen.
+	utils.ClosePanel(contentChan)
 	if err != nil {
-		fmt.Println(err)
+		utils.ErrorPanel(err)
 		return
 	}
-
-	// What was kept back as a possible partial tag is plain text after all. A
-	// <think> block that was never closed ends here, before the response panel.
-	if inThink {
-		contentChan <- utils.ContentUpdateMsg{
-			PanelName: utils.MessageThinking,
-			Content:   parseBuffer,
-			Replace:   false,
-			Finalize:  true,
-		}
-	} else {
-		streamBuffer += parseBuffer
-	}
-
-	// Flush any remaining content in buffer
-	if streamBuffer != "" {
-		contentChan <- utils.ContentUpdateMsg{
-			PanelName: utils.MessageResponse,
-			Content:   streamBuffer,
-			Replace:   false,
-		}
-	}
-
-	// Finalize response panel
-	contentChan <- utils.ContentUpdateMsg{
-		PanelName: utils.MessageResponse,
-		Content:   "",
-		Replace:   false,
-		Finalize:  true,
-	}
-
-	// Close channel to stop the streaming goroutine
-	close(contentChan)
-	// We wait a bit to ensure streaming output is finished
-	time.Sleep(100 * time.Millisecond)
-
-	// Since StartSimplePanel now handles the panel rendering and clearing,
-	// we don't need to do manual clearing or print the final panel here.
-	// However, we might want to ensure the final state is consistent.
-	// But StartSimplePanel runs in a goroutine that consumes the channel.
-	// When we close the channel, the loop finishes.
-
-	// If we want to guarantee the final panel is printed by the goroutine,
-	// we just need to ensure all content was sent.
-
-	if _, err := a.checkPrinted(fullResponse); err != nil {
+	if _, err := a.checkPrinted(fullResponse.String()); err != nil {
 		utils.ErrorPanel(err)
 	}
 }
@@ -3339,4 +3084,39 @@ func (a *Agent) GetToolByName(name string) toolkit.Tool {
 	}
 
 	return nil
+}
+
+// withParallelTools adds the option that runs tool calls at the same time.
+func withParallelTools(opts []models.Option, parallel bool) []models.Option {
+	if !parallel {
+		return opts
+	}
+	return append(slices.Clip(opts), models.WithParallelToolCalls(true))
+}
+
+// sharedOutputMu guards the OutputSchema pointer that runs fill for callers
+// reading it.
+var sharedOutputMu sync.Mutex
+
+// decodeOutput decodes the structured answer into a new value of the
+// OutputSchema type, so each run has its own: RunResponse.Output points to it
+// and concurrent runs do not write over each other. When OutputSchema is a
+// pointer it is also given the value, for the callers that read it after Run;
+// with concurrent runs it holds the last one, read RunResponse.Output instead.
+func (a *Agent) decodeOutput(data []byte, failure string) (interface{}, error) {
+	schemaType := reflect.TypeOf(a.outputSchema)
+	shared := schemaType.Kind() == reflect.Ptr
+	if shared {
+		schemaType = schemaType.Elem()
+	}
+	result := reflect.New(schemaType)
+	if err := json.Unmarshal(data, result.Interface()); err != nil {
+		return nil, fmt.Errorf("%s: %w\nResponse preview: %s", failure, err, truncateString(string(data), 500))
+	}
+	if shared {
+		sharedOutputMu.Lock()
+		reflect.ValueOf(a.outputSchema).Elem().Set(result.Elem())
+		sharedOutputMu.Unlock()
+	}
+	return result.Interface(), nil
 }

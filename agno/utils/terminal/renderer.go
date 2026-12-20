@@ -3,10 +3,13 @@ package terminal
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
 
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
+	"golang.org/x/term"
 )
 
 // PanelRenderer handles rendering of different panel types
@@ -15,6 +18,8 @@ type PanelRenderer struct {
 	maxWidth   int
 	Markdown   bool // Exported for external access
 	glamourRdr *glamour.TermRenderer
+	// mu serializes glamour, which is not safe for concurrent use.
+	mu sync.Mutex
 }
 
 // NewRenderer creates a new panel renderer with default settings
@@ -37,10 +42,16 @@ func NewRenderer(maxWidth int, useMarkdown bool) *PanelRenderer {
 		if width == 0 {
 			width = 80
 		}
-		glamourRdr, _ = glamour.NewTermRenderer(
-			glamour.WithAutoStyle(),
-			glamour.WithWordWrap(width-12),
-		)
+		// The panel's text area is its width minus the padding (2 on each side);
+		// glamour lines end 2 columns before the wrap width. A wider wrap makes
+		// lipgloss wrap the lines again, leaving single words on their own line.
+		contentWidth := max(width-12, 40)
+		// Asking a terminal for its background takes seconds when there is none.
+		style := glamour.WithStandardStyle("notty")
+		if term.IsTerminal(int(os.Stdout.Fd())) {
+			style = glamour.WithAutoStyle()
+		}
+		glamourRdr, _ = glamour.NewTermRenderer(style, glamour.WithWordWrap(contentWidth-2))
 	}
 
 	return &PanelRenderer{
@@ -113,7 +124,7 @@ func (r *PanelRenderer) RenderResponse(content string, duration float64) string 
 
 	// Render markdown if enabled
 	if r.Markdown && r.glamourRdr != nil {
-		rendered, err := r.glamourRdr.Render(content)
+		rendered, err := r.renderMarkdown(content)
 		if err == nil {
 			content = strings.TrimSpace(rendered)
 		}
@@ -265,7 +276,7 @@ func (r *PanelRenderer) RenderCustom(emoji, title, content string, color lipglos
 		MarginBottom(1)
 
 	if r.maxWidth > 0 {
-		customStyle = customStyle.Width(r.maxWidth - 8)
+		customStyle = customStyle.Width(max(r.maxWidth-12, 40))
 	}
 
 	panel := customStyle.Render(
@@ -286,10 +297,17 @@ func (r *PanelRenderer) RenderMarkdown(content string) string {
 		return content
 	}
 
-	rendered, err := r.glamourRdr.Render(content)
+	rendered, err := r.renderMarkdown(content)
 	if err != nil {
 		return content
 	}
 
 	return strings.TrimSpace(rendered)
+}
+
+// renderMarkdown renders with glamour, one call at a time.
+func (r *PanelRenderer) renderMarkdown(content string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.glamourRdr.Render(content)
 }

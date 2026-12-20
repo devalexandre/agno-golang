@@ -38,6 +38,16 @@ type CallOptions struct {
 	StreamingFunc       func(context.Context, []byte) error `json:"-"`                               // Callback function for streaming.
 	Tools               []tools.Tools                       `json:"tools,omitempty"`                 // Tools for function calls.
 	ToolCall            []toolkit.Tool                      `json:"-"`                               // Tools for function calls.
+	// ParallelToolCalls runs the tool calls of one model turn at the same
+	// time. The tools must be safe for concurrent use.
+	ParallelToolCalls bool `json:"-"`
+}
+
+// WithParallelToolCalls runs the tool calls the model makes in one turn at the
+// same time, each in its own goroutine, instead of one after the other. The
+// tools must be safe for concurrent use.
+func WithParallelToolCalls(parallel bool) Option {
+	return func(o *CallOptions) { o.ParallelToolCalls = parallel }
 }
 
 func WithTools(tool []toolkit.Tool) Option {
@@ -112,6 +122,15 @@ func DefaultOptions() *ClientOptions {
 func WithID(id string) func(*ClientOptions) {
 	return func(o *ClientOptions) {
 		o.ID = id
+	}
+}
+
+// WithHTTPClient sends the requests of the model through c, for example one
+// whose Transport is a ratelimit.Transport shared with other models. Used by the
+// Ollama, OpenAI (and OpenAI-compatible) and Anthropic clients.
+func WithHTTPClient(c *http.Client) func(*ClientOptions) {
+	return func(o *ClientOptions) {
+		o.HTTPClient = c
 	}
 }
 

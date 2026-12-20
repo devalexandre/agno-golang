@@ -58,7 +58,8 @@ func main() {
 
 	// Two ways to access the result:
 
-	// 1. Use the original pointer (movieScript is already filled!)
+	// 1. Use the original pointer (filled with the last run; with concurrent
+	//    runs, use run.Output instead)
 	fmt.Println("Method 1: Using original pointer")
 	scriptJSON, _ := json.MarshalIndent(movieScript, "", "  ")
 	fmt.Println(string(scriptJSON))
