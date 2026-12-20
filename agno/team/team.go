@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/devalexandre/agno-golang/agno/agent"
+	"github.com/devalexandre/agno-golang/agno/guardrails"
 	"github.com/devalexandre/agno-golang/agno/memory"
 	"github.com/devalexandre/agno-golang/agno/models"
 	"github.com/devalexandre/agno-golang/agno/storage"
@@ -69,6 +70,15 @@ type TeamConfig struct {
 	Stream               bool
 	Async                bool // Execute members concurrently when possible
 
+	// InputGuardrails validate the input before the leader and the members see it.
+	// Those implementing guardrails.InputChecker may rewrite it (e.g. PII masking).
+	// A rejected input ends the run with an error.
+	InputGuardrails []guardrails.Guardrail
+	// OutputGuardrails validate the final answer before it is returned, streamed
+	// or stored. Those implementing guardrails.OutputChecker may rewrite it. They
+	// do not see the answers of the members; use the guardrails of each agent.
+	OutputGuardrails []guardrails.Guardrail
+
 	// Followups generates suggested follow-up prompts after a successful run
 	// into RunResponse.Followups. Nil disables it.
 	Followups *agent.FollowupConfig
@@ -86,6 +96,9 @@ type Team struct {
 	members      []TeamMember
 	mode         TeamMode
 	tools        []toolkit.Tool
+
+	inputGuardrails  []guardrails.Guardrail
+	outputGuardrails []guardrails.Guardrail
 
 	// Memory
 	memory                 memory.MemoryManager
@@ -142,9 +155,10 @@ func (aw *AgentWrapper) RedactInput(text string) string {
 	return aw.agent.RedactInput(text)
 }
 
-// RedactInput removes from text what the input guardrails of any member would
-// hide. It is meant for storing the input of a run; see Agent.RedactInput.
+// RedactInput removes from text what the input guardrails of the team or of any
+// member would hide. It is meant for storing the input of a run; see Agent.RedactInput.
 func (t *Team) RedactInput(text string) string {
+	text = guardrails.RedactText(t.inputGuardrails, text)
 	for _, m := range t.members {
 		if r, ok := m.(interface{ RedactInput(string) string }); ok {
 			text = r.RedactInput(text)
@@ -182,6 +196,9 @@ func NewTeam(config TeamConfig) *Team {
 		members:      members,
 		mode:         config.Mode,
 		tools:        config.Tools,
+
+		inputGuardrails:  config.InputGuardrails,
+		outputGuardrails: config.OutputGuardrails,
 
 		// Memory
 		memory:                 config.Memory,
@@ -230,7 +247,11 @@ func (t *Team) GetRole() string {
 // Run executes a task using the team
 func (t *Team) Run(prompt string) (models.RunResponse, error) {
 	var response models.RunResponse
-	var err error
+
+	prompt, err := t.checkInput(prompt)
+	if err != nil {
+		return models.RunResponse{Status: models.RunStatusError}, err
+	}
 
 	switch t.mode {
 	case RouteMode:
@@ -246,6 +267,10 @@ func (t *Team) Run(prompt string) (models.RunResponse, error) {
 	// A member paused for human-in-the-loop: the team run is paused too.
 	if err == nil && response.Status == models.RunStatusPaused {
 		return response, nil
+	}
+
+	if err == nil {
+		response, err = t.checkOutput(response)
 	}
 
 	// Save to memory and/or storage if successful
