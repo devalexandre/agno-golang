@@ -69,7 +69,17 @@ type TeamConfig struct {
 	Markdown             bool
 	Debug                bool
 	Stream               bool
-	Async                bool // Execute members concurrently when possible
+	// Async runs at the same time the members' tasks that do not depend on
+	// each other: in collaborate mode every member, in coordinate mode the
+	// tasks of each stage of the leader's plan.
+	Async bool
+	// MaxConcurrency caps how many members run at the same time with Async.
+	// Zero runs every task of a stage at once.
+	MaxConcurrency int
+	// MemberTimeout is how long a member may work on its task in coordinate
+	// and collaborate modes. A member that takes longer fails its task and the
+	// leader answers with what the others found. Zero sets no limit.
+	MemberTimeout time.Duration
 
 	// InputGuardrails validate the input before the leader and the members see it.
 	// Those implementing guardrails.InputChecker may rewrite it (e.g. PII masking).
@@ -122,6 +132,8 @@ type Team struct {
 	debug                bool
 	stream               bool
 	async                bool
+	maxConcurrency       int
+	memberTimeout        time.Duration
 
 	// Session state
 	messages []models.Message
@@ -235,6 +247,8 @@ func NewTeam(config TeamConfig) *Team {
 		debug:                config.Debug,
 		stream:               config.Stream,
 		async:                config.Async,
+		maxConcurrency:       config.MaxConcurrency,
+		memberTimeout:        config.MemberTimeout,
 
 		// Initialize session state
 		messages: []models.Message{},
@@ -393,19 +407,28 @@ func (t *Team) runCoordinateMode(ctx context.Context, prompt string) (models.Run
 		},
 	}
 
-	// Get coordination plan from team leader
-	_, err := t.model.Invoke(ctx, messages)
+	// The leader splits the request into tasks for the members.
+	planned, err := t.model.Invoke(ctx, messages)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
+	return t.runPlanned(ctx, CoordinateMode, prompt, t.planTasks(planned.Content, prompt))
+}
 
-	// Step 2: Execute members (simplified - execute all for now)
-	memberResponses, pause := t.runMembersFrom(ctx, prompt, 0, nil)
-	if pause != nil {
-		pause.state.Mode = CoordinateMode
+// runPlanned runs the tasks and has the leader answer from their results.
+func (t *Team) runPlanned(ctx context.Context, mode TeamMode, prompt string, tasks []memberTask) (models.RunResponse, error) {
+	results := make([]taskResult, len(tasks))
+	if pause := t.runTasks(ctx, prompt, tasks, results); pause != nil {
+		pause.state.Mode = mode
 		return t.pauseForMember(ctx, pause.state, pause.memberResp), nil
 	}
-
+	if err := ctx.Err(); err != nil {
+		return models.RunResponse{Status: models.RunStatusCancelled}, context.Cause(ctx)
+	}
+	memberResponses := t.taskResponses(prompt, tasks, results)
+	if mode == CollaborateMode {
+		return t.finishCollaborate(ctx, prompt, memberResponses)
+	}
 	return t.finishCoordinate(ctx, prompt, memberResponses)
 }
 
@@ -447,22 +470,7 @@ func (t *Team) finishCoordinate(ctx context.Context, prompt string, memberRespon
 
 // runCollaborateMode gives all members the same task and synthesizes their outputs
 func (t *Team) runCollaborateMode(ctx context.Context, prompt string) (models.RunResponse, error) {
-	// Step 1: Execute all members with the same task
-	memberResponses := []string{}
-
-	// Execute members concurrently if async is enabled
-	if t.async {
-		return t.runCollaborateModeAsync(ctx, prompt)
-	}
-
-	// Sequential execution
-	memberResponses, pause := t.runMembersFrom(ctx, prompt, 0, memberResponses)
-	if pause != nil {
-		pause.state.Mode = CollaborateMode
-		return t.pauseForMember(ctx, pause.state, pause.memberResp), nil
-	}
-
-	return t.finishCollaborate(ctx, prompt, memberResponses)
+	return t.runPlanned(ctx, CollaborateMode, prompt, t.everyMember(prompt))
 }
 
 // finishCollaborate resolves conflicts and synthesizes (collaborate mode).
@@ -569,9 +577,14 @@ Your task is to create a coordination plan that assigns specific sub-tasks to ap
 Instructions:
 - Break down the user's request into sub-tasks if needed
 - Assign tasks to team members based on their expertise
-- Consider dependencies between tasks
-- Plan the sequence of execution
 - Ensure all aspects of the request are covered
+- Tasks of the same stage run at the same time. Put a task in a later stage
+  only when it needs the results of an earlier one (write after research):
+  it receives them
+- Do not answer the request yourself
+
+Reply only with JSON, in this form:
+{"tasks": [{"member": "<member name, exactly as listed>", "task": "<what this member must do>", "stage": 1}]}
 
 Team Description: %s
 Team Instructions: %s`, membersInfo, t.description, strings.Join(t.instructions, "\n"))
@@ -629,88 +642,6 @@ Guidelines:
 - Maintain objectivity while leveraging all viewpoints`, prompt, t.description, strings.Join(t.instructions, "\n"))
 
 	return synthesisPrompt
-}
-
-// runCollaborateModeAsync executes collaboration mode with concurrent member execution
-func (t *Team) runCollaborateModeAsync(ctx context.Context, prompt string) (models.RunResponse, error) {
-	// Channel to collect member responses
-	type memberResult struct {
-		response string
-		name     string
-		err      error
-	}
-
-	results := make(chan memberResult, len(t.members))
-
-	// Execute all members concurrently
-	for _, member := range t.members {
-		go func(m TeamMember) {
-			resp, err := t.runMember(ctx, m, prompt)
-			if err != nil {
-				results <- memberResult{err: err, name: m.GetName()}
-				return
-			}
-			observeMember(ctx, m, resp)
-
-			if t.showMembersResponses {
-				results <- memberResult{
-					response: fmt.Sprintf("**%s Response:**\n%s", m.GetName(), resp.TextContent),
-					name:     m.GetName(),
-				}
-			} else {
-				results <- memberResult{
-					response: resp.TextContent,
-					name:     m.GetName(),
-				}
-			}
-		}(member)
-	}
-
-	// Collect all responses
-	memberResponses := []string{}
-	for i := 0; i < len(t.members); i++ {
-		result := <-results
-		if result.err != nil {
-			if t.debug {
-				memberResponses = append(memberResponses, fmt.Sprintf("Member %s error: %v", result.name, result.err))
-			}
-			continue
-		}
-		memberResponses = append(memberResponses, result.response)
-	}
-
-	// Synthesize responses
-	synthesisPrompt := t.buildCollaborationSynthesisPrompt(prompt)
-
-	synthesisMessages := []models.Message{
-		{
-			Role:    models.TypeSystemRole,
-			Content: synthesisPrompt,
-		},
-		{
-			Role:    models.TypeUserRole,
-			Content: fmt.Sprintf("Original request: %s\n\nPlease synthesize the following collaborative responses:\n\n%s", prompt, strings.Join(memberResponses, "\n\n---\n\n")),
-		},
-	}
-
-	finalResp, err := t.invokeAnswer(ctx, synthesisMessages)
-	if err != nil {
-		return models.RunResponse{}, err
-	}
-
-	return models.RunResponse{
-		TextContent: finalResp.Content,
-		ContentType: "text",
-		Event:       "TeamCollaborateAsyncResponse",
-		Messages: []models.Message{
-			{
-				Role:    models.Role(finalResp.Role),
-				Content: finalResp.Content,
-			},
-		},
-		Model:     finalResp.Model,
-		CreatedAt: time.Now().Unix(),
-	}, nil
 }
 
 // loadSession loads existing session messages from memory and storage

@@ -16,13 +16,18 @@ var ErrTeamPausedRunNotFound = errors.New("team paused run not found")
 
 // teamPausedRun is where a team run stopped because a member paused.
 type teamPausedRun struct {
-	RunID           string
-	Prompt          string
-	Mode            TeamMode
-	MemberIndex     int
-	MemberResponses []string
-	Model           string
-	MemberRun       models.RunResponse
+	RunID       string
+	Prompt      string
+	Mode        TeamMode
+	MemberIndex int
+	Model       string
+	MemberRun   models.RunResponse
+
+	// The tasks of a coordinate or collaborate run, how they ended so far and
+	// the task of the member that paused.
+	Tasks   []memberTask
+	Results []taskResult
+	Task    int
 }
 
 type teamHITL struct {
@@ -33,34 +38,6 @@ type teamHITL struct {
 type memberPause struct {
 	state      *teamPausedRun
 	memberResp models.RunResponse
-}
-
-// runMembersFrom runs members sequentially from index start, stopping at the
-// first member whose run pauses.
-func (t *Team) runMembersFrom(ctx context.Context, prompt string, start int, memberResponses []string) ([]string, *memberPause) {
-	for i := start; i < len(t.members) && ctx.Err() == nil; i++ {
-		member := t.members[i]
-		memberResp, err := t.runMember(ctx, member, prompt)
-		if err != nil {
-			if t.debug {
-				memberResponses = append(memberResponses, fmt.Sprintf("Member %d (%s) error: %v", i+1, member.GetName(), err))
-			}
-			continue
-		}
-		if memberResp.Status == models.RunStatusPaused {
-			return memberResponses, &memberPause{
-				state: &teamPausedRun{
-					Prompt:          prompt,
-					MemberIndex:     i,
-					MemberResponses: append([]string(nil), memberResponses...),
-				},
-				memberResp: memberResp,
-			}
-		}
-		observeMember(ctx, member, memberResp)
-		memberResponses = t.appendMemberResponse(memberResponses, member, memberResp)
-	}
-	return memberResponses, nil
 }
 
 func (t *Team) appendMemberResponse(responses []string, member TeamMember, resp models.RunResponse) []string {
@@ -178,13 +155,18 @@ func (t *Team) ContinueRun(ctx context.Context, run interface{}, requirements ..
 	case RouteMode:
 		response = routeResponse(memberResp, st.Model)
 	default:
-		responses := t.appendMemberResponse(st.MemberResponses, member, memberResp)
-		responses, pause := t.runMembersFrom(ctx, st.Prompt, st.MemberIndex+1, responses)
-		if pause != nil {
+		st.Results[st.Task] = taskResult{State: taskDone, Resp: memberResp}
+		observeMember(ctx, member, memberResp)
+		// The other tasks paused in the same stage, then the stages after.
+		if pause := t.runTasks(ctx, st.Prompt, st.Tasks, st.Results); pause != nil {
 			pause.state.Mode = st.Mode
 			pause.state.RunID = runID
 			return t.pauseForMember(ctx, pause.state, pause.memberResp), nil
 		}
+		if err := ctx.Err(); err != nil {
+			return models.RunResponse{RunID: runID, Status: models.RunStatusCancelled}, context.Cause(ctx)
+		}
+		responses := t.taskResponses(st.Prompt, st.Tasks, st.Results)
 		if st.Mode == CollaborateMode {
 			response, err = t.finishCollaborate(ctx, st.Prompt, responses)
 		} else {

@@ -32,6 +32,15 @@ func withMemberObserver(fn func(TeamMember, models.RunResponse)) RunOption {
 
 type observerKey struct{}
 
+type startKey struct{}
+
+// observeStart reports a member starting its task.
+func observeStart(ctx context.Context, m TeamMember, task string) {
+	if fn, ok := ctx.Value(startKey{}).(func(TeamMember, string)); ok {
+		fn(m, task)
+	}
+}
+
 func sinkOf(ctx context.Context) *streamSink {
 	s, _ := ctx.Value(sinkKey{}).(*streamSink)
 	return s
@@ -114,12 +123,19 @@ func (t *Team) streamedRun(ctx context.Context, o RunOptions, prompt string) (mo
 		sink = &streamSink{fn: o.sink}
 		ctx = context.WithValue(ctx, sinkKey{}, sink)
 	}
+	var mu sync.Mutex // members of an async team start and end concurrently
 	if o.observe != nil {
-		var mu sync.Mutex // members of an async team end concurrently
 		ctx = context.WithValue(ctx, observerKey{}, func(m TeamMember, r models.RunResponse) {
 			mu.Lock()
 			defer mu.Unlock()
 			o.observe(m, r)
+		})
+	}
+	if o.started != nil {
+		ctx = context.WithValue(ctx, startKey{}, func(m TeamMember, task string) {
+			mu.Lock()
+			defer mu.Unlock()
+			o.started(m, task)
 		})
 	}
 	resp, err := t.run(ctx, prompt)

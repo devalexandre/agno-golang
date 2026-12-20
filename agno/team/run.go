@@ -19,6 +19,7 @@ type RunOptions struct {
 
 	sink    func([]byte) error
 	observe func(TeamMember, models.RunResponse)
+	started func(TeamMember, string)
 }
 
 // WithRunID sets the run ID, so the caller can stop the run with Team.CancelRun.
