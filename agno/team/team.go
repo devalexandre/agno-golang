@@ -142,6 +142,11 @@ func (aw *AgentWrapper) GetRole() string {
 	return aw.agent.GetRole()
 }
 
+// GetDescription returns the description of the agent.
+func (aw *AgentWrapper) GetDescription() string {
+	return aw.agent.GetDescription()
+}
+
 func (aw *AgentWrapper) Run(prompt string) (models.RunResponse, error) {
 	return aw.agent.Run(prompt)
 }
@@ -302,46 +307,31 @@ func (t *Team) Run(prompt string) (models.RunResponse, error) {
 
 // runRouteMode routes the request to the most appropriate team member
 func (t *Team) runRouteMode(prompt string) (models.RunResponse, error) {
-	// Step 1: Use team leader to decide which member should handle the request
-	routingPrompt := t.buildRoutingPrompt(prompt)
-
-	messages := []models.Message{
-		{
-			Role:    models.TypeSystemRole,
-			Content: routingPrompt,
-		},
-		{
-			Role:    models.TypeUserRole,
-			Content: prompt,
-		},
+	if len(t.members) == 0 {
+		return models.RunResponse{
+			TextContent: "No team members available",
+			ContentType: "text",
+			Event:       "TeamError",
+			CreatedAt:   time.Now().Unix(),
+		}, nil
 	}
 
-	// Get routing decision from team leader
-	resp, err := t.model.Invoke(t.ctx, messages)
+	index, model, err := t.routeRequest(prompt)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
-
-	// Step 2: Execute the selected member(s)
-	// For now, let's route to the first member (simplified implementation)
-	if len(t.members) > 0 {
-		memberResponse, err := t.members[0].Run(prompt)
-		if err != nil {
-			return models.RunResponse{}, err
-		}
-		if memberResponse.Status == models.RunStatusPaused {
-			return t.pauseForMember(&teamPausedRun{Prompt: prompt, Mode: RouteMode, MemberIndex: 0, Model: resp.Model}, memberResponse), nil
-		}
-
-		return routeResponse(memberResponse, resp.Model), nil
+	if t.debug {
+		fmt.Printf("Team %s routed the request to %s\n", t.name, t.members[index].GetName())
 	}
 
-	return models.RunResponse{
-		TextContent: "No team members available",
-		ContentType: "text",
-		Event:       "TeamError",
-		CreatedAt:   time.Now().Unix(),
-	}, nil
+	memberResponse, err := t.members[index].Run(prompt)
+	if err != nil {
+		return models.RunResponse{}, err
+	}
+	if memberResponse.Status == models.RunStatusPaused {
+		return t.pauseForMember(&teamPausedRun{Prompt: prompt, Mode: RouteMode, MemberIndex: index, Model: model}, memberResponse), nil
+	}
+	return routeResponse(memberResponse, model), nil
 }
 
 // runCoordinateMode delegates tasks to members and synthesizes their outputs
@@ -511,11 +501,6 @@ func (t *Team) RunStream(prompt string, fn func([]byte) error) error {
 
 // buildRoutingPrompt creates a prompt for routing decisions
 func (t *Team) buildRoutingPrompt(prompt string) string {
-	membersInfo := ""
-	for i, member := range t.members {
-		membersInfo += fmt.Sprintf("%d. %s - %s\n", i+1, member.GetName(), member.GetRole())
-	}
-
 	routingPrompt := fmt.Sprintf(`You are a team leader responsible for routing user requests to the most appropriate team member.
 
 Team Members:
@@ -528,10 +513,11 @@ Instructions:
 - Consider each team member's role and expertise
 - Route the request to the member who can best address the user's needs
 - If multiple members could help, choose the most specialized one
-- Respond with the member's name and a brief explanation of why they were chosen
+- Do not answer the request yourself
+- Reply only with the name of the chosen member, exactly as listed, and nothing else
 
 Team Description: %s
-Team Instructions: %s`, membersInfo, t.description, strings.Join(t.instructions, "\n"))
+Team Instructions: %s`, t.memberList(), t.description, strings.Join(t.instructions, "\n"))
 
 	return routingPrompt
 }
