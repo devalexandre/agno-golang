@@ -68,25 +68,25 @@ func useMarkdown(markdown bool) {
 // ThinkingPanel displays a thinking panel and returns nil (for compatibility)
 func ThinkingPanel(content string) interface{} {
 	panel := renderer().RenderThinking(content)
-	fmt.Println(panel)
+	printAbove(panel)
 	return nil // Return nil for compatibility with old spinner interface
 }
 
 func ThinkPanel(content string) interface{} {
 	panel := renderer().RenderThink(content, 0)
-	fmt.Println(panel)
+	printAbove(panel)
 	return nil // Return nil for compatibility with old spinner interface
 }
 
 func ThinkPanelWithDuration(content string, duration float64) interface{} {
 	panel := renderer().RenderThink(content, duration)
-	fmt.Println(panel)
+	printAbove(panel)
 	return nil
 }
 
 func MessagePanel(content string) interface{} {
 	panel := renderer().RenderMessage(content)
-	fmt.Println(panel)
+	printAbove(panel)
 	return nil
 }
 
@@ -109,71 +109,97 @@ func ResponsePanel(content string, sp interface{}, start time.Time, markdown boo
 	useMarkdown(markdown)
 
 	panel := renderer().RenderResponse(content, duration)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // ToolCallPanel displays a tool call panel
 func ToolCallPanel(content string) {
 	panel := renderer().RenderToolCallSimple(content)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // ToolCallPanelWithArgs displays a tool call panel with structured arguments
 func ToolCallPanelWithArgs(toolName string, args interface{}) {
 	panel := renderer().RenderToolCall(toolName, args)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // DebugPanel displays a debug panel
 func DebugPanel(content string) {
 	panel := renderer().RenderDebug(content)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // SkillCallPanel displays a skill call panel with structured arguments
 func SkillCallPanel(title, content string) {
 	panel := renderer().RenderCustom("🛠", title, content, terminal.InfoColor)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // MemberPanel shows the answer of a team member.
 func MemberPanel(name, content string) {
 	r := renderer()
-	fmt.Println(r.RenderCustom("🤖", name, r.RenderMarkdown(content), terminal.ThinkingColor))
+	printAbove(r.RenderCustom("🤖", name, r.RenderMarkdown(content), terminal.ThinkingColor))
 }
 
 // ErrorPanel displays an error panel
 func ErrorPanel(err error) {
 	panel := renderer().RenderError(err)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // SuccessPanel displays a success panel
 func SuccessPanel(content string) {
 	panel := renderer().RenderSuccess(content)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // WarningPanel displays a warning panel
 func WarningPanel(content string) {
 	panel := renderer().RenderWarning(content)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // InfoPanel displays an info panel
 func InfoPanel(content string) {
 	panel := renderer().RenderInfo(content)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // ReasoningPanel displays a reasoning panel
 func ReasoningPanel(content string) {
 	panel := renderer().RenderCustom("💭", "Reasoning...", content, terminal.WarningColor)
-	fmt.Println(panel)
+	printAbove(panel)
 }
 
 // liveRefresh is how often a live panel is redrawn while text arrives.
 const liveRefresh = 50 * time.Millisecond
+
+// screen guards the terminal while a live panel draws on it. A panel printed
+// meanwhile, such as a tool call, clears the live view, prints above it and
+// leaves the view to be drawn again below it.
+var screen struct {
+	sync.Mutex
+	drawn  int  // rows of the live view now on the screen
+	redraw bool // the live view was cleared to print above it
+}
+
+// printAbove prints a whole panel, above the live view if one is drawn.
+func printAbove(panel string) {
+	screen.Lock()
+	defer screen.Unlock()
+	clearLiveView()
+	fmt.Println(panel)
+}
+
+// clearLiveView removes the live view from the screen. The caller holds screen.
+func clearLiveView() {
+	if screen.drawn > 0 {
+		fmt.Printf("\033[%dA\r\033[J", screen.drawn)
+		screen.drawn = 0
+		screen.redraw = true
+	}
+}
 
 // livePanels holds the done channel of each live panel, for ClosePanel.
 var livePanels sync.Map
@@ -210,7 +236,6 @@ func runLivePanel(ch <-chan ContentUpdateMsg, sp interface{}, start time.Time, m
 	var acc strings.Builder
 	var active MessageType
 	var lastAgent string
-	drawn := 0 // rows of the live view now on the screen
 	dirty := false
 	ticker := time.NewTicker(liveRefresh)
 	defer ticker.Stop()
@@ -228,29 +253,30 @@ func runLivePanel(ch <-chan ContentUpdateMsg, sp interface{}, start time.Time, m
 			return r.RenderResponse(acc.String(), duration)
 		}
 	}
-	clearLive := func() {
-		if drawn > 0 {
-			fmt.Printf("\033[%dA\r\033[J", drawn)
-			drawn = 0
-		}
-	}
 	drawLive := func() {
 		dirty = false
 		if !isTTY || active == "" {
 			return
 		}
 		view, rows := fitScreen(render(false))
-		clearLive()
+		screen.Lock()
+		defer screen.Unlock()
+		clearLiveView()
+		screen.redraw = false
 		fmt.Print(view)
-		drawn = rows
+		screen.drawn = rows
 	}
 	// finish replaces the live view with the whole panel.
 	finish := func() {
 		if active == "" {
 			return
 		}
-		clearLive()
-		fmt.Print(strings.TrimRight(render(true), "\n") + "\n")
+		panel := strings.TrimRight(render(true), "\n") + "\n"
+		screen.Lock()
+		clearLiveView()
+		screen.redraw = false
+		fmt.Print(panel)
+		screen.Unlock()
 		acc.Reset()
 		active, dirty = "", false
 	}
@@ -277,7 +303,7 @@ func runLivePanel(ch <-chan ContentUpdateMsg, sp interface{}, start time.Time, m
 			}
 			if u.AgentName != "" && u.AgentName != lastAgent {
 				finish()
-				fmt.Printf("\n▼ %s\n", formatAgentHeader(u.AgentName, u.Color))
+				printAbove("\n▼ " + formatAgentHeader(u.AgentName, u.Color))
 				lastAgent = u.AgentName
 			}
 			active = u.PanelName
@@ -291,7 +317,10 @@ func runLivePanel(ch <-chan ContentUpdateMsg, sp interface{}, start time.Time, m
 			}
 			dirty = true
 		case <-ticker.C:
-			if dirty {
+			screen.Lock()
+			redraw := screen.redraw
+			screen.Unlock()
+			if dirty || redraw {
 				drawLive()
 			}
 		}
@@ -378,7 +407,7 @@ func printPanel(panelName MessageType, content string, sp interface{}, start tim
 		ThinkingPanel(content)
 	default:
 		// Default to info panel
-		fmt.Println(renderer().RenderCustom("ℹ", string(panelName), content, terminal.InfoColor))
+		printAbove(renderer().RenderCustom("ℹ", string(panelName), content, terminal.InfoColor))
 	}
 }
 
