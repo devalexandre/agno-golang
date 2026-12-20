@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"time"
 
@@ -53,11 +52,12 @@ func (a *Agent) historyView() []models.Message {
 		return nil
 	}
 	var out []models.Message
-	if a.compactionRecord != nil {
-		out = append(out, compaction.SummaryMessage(a.compactionRecord))
+	h := a.session.history()
+	if h.record != nil {
+		out = append(out, compaction.SummaryMessage(h.record))
 	}
-	if len(a.messages) > 0 {
-		out = append(out, a.filterToolCallsFromHistory(a.messages)...)
+	if len(h.messages) > 0 {
+		out = append(out, a.filterToolCallsFromHistory(h.messages)...)
 	}
 	return out
 }
@@ -71,14 +71,10 @@ func (a *Agent) historyRunLimit() int {
 	return a.numHistoryRuns
 }
 
-// trimHistory keeps only the most recent runs in memory.
-func (a *Agent) trimHistory() {
-	if limit := a.historyRunLimit(); limit > 0 {
-		maxMessages := limit * 2 // user + assistant per run
-		if len(a.messages) > maxMessages {
-			a.messages = a.messages[len(a.messages)-maxMessages:]
-		}
-	}
+// appendHistory adds an exchange to the session, keeping only the most recent
+// runs in memory.
+func (a *Agent) appendHistory(msgs ...models.Message) {
+	a.session.appendMessages(a.historyRunLimit()*2, msgs...) // user + assistant per run
 }
 
 // maybeCompactBeforeRun folds older history when the request crosses the
@@ -87,11 +83,12 @@ func (a *Agent) maybeCompactBeforeRun(parts *requestParts) {
 	if a.compactor == nil || !a.addHistoryToMessages || !a.compactor.Config().HasThreshold() {
 		return
 	}
-	if len(a.messages) == 0 || !a.compactor.ShouldCompact(parts.join()) {
+	seen := a.session.history()
+	if len(seen.messages) == 0 || !a.compactor.ShouldCompact(parts.join()) {
 		return
 	}
-	res, err := a.compactor.Compact(a.ctx, a.messages, compaction.Options{
-		Previous: a.compactionRecord,
+	res, err := a.compactor.Compact(a.ctx, seen.messages, compaction.Options{
+		Previous: seen.record,
 		Prefix:   parts.prefix,
 		RunID:    a.currentRunID(),
 		Model:    a.model,
@@ -105,7 +102,7 @@ func (a *Agent) maybeCompactBeforeRun(parts *requestParts) {
 		}
 		return
 	}
-	a.applyCompaction(res)
+	a.applyCompaction(res, seen)
 	parts.history = a.historyView()
 }
 
@@ -115,13 +112,14 @@ func (a *Agent) recoverFromOverflow(parts *requestParts, err error) bool {
 	if a.compactor == nil || !a.compactor.Config().OnContextOverflow || !models.IsContextOverflowError(err) {
 		return false
 	}
-	if len(a.messages) == 0 {
+	seen := a.session.history()
+	if len(seen.messages) == 0 {
 		log.Printf("Compaction: the request exceeded the model's context window and there is no history to fold.")
 		return false
 	}
 	before := a.compactor.CountTokens(parts.join())
-	res, cerr := a.compactor.Compact(a.ctx, a.messages, compaction.Options{
-		Previous:    a.compactionRecord,
+	res, cerr := a.compactor.Compact(a.ctx, seen.messages, compaction.Options{
+		Previous:    seen.record,
 		Prefix:      parts.prefix,
 		RunID:       a.currentRunID(),
 		Model:       a.model,
@@ -140,7 +138,7 @@ func (a *Agent) recoverFromOverflow(parts *requestParts, err error) bool {
 		log.Printf("Compaction: folding after a context-window rejection did not shrink the request (%d -> %d tokens), not retrying.", before, after)
 		return false
 	}
-	a.applyCompaction(res)
+	a.applyCompaction(res, seen)
 	parts.history = a.historyView()
 	log.Printf("Compaction: request exceeded the context window, folded %d messages (%d -> %d tokens) and retrying once.",
 		res.Record.MessagesCompacted, before, after)
@@ -150,9 +148,8 @@ func (a *Agent) recoverFromOverflow(parts *requestParts, err error) bool {
 // applyCompaction makes a successful fold the record in force: the replayed
 // history becomes the kept tail, the record is attached to the current run
 // and persisted in the session.
-func (a *Agent) applyCompaction(res *compaction.Result) {
-	a.messages = res.Kept
-	a.compactionRecord = res.Record
+func (a *Agent) applyCompaction(res *compaction.Result, seen historySnapshot) {
+	a.session.fold(res, seen)
 	if a.currentRun != nil {
 		a.currentRun.compaction = res.Record
 	}
@@ -170,33 +167,28 @@ func (a *Agent) currentRunID() string {
 
 // persistCompaction stores the record in force in the session's SessionData.
 func (a *Agent) persistCompaction() error {
-	if a.db == nil || a.sessionID == "" || a.compactionRecord == nil {
+	if a.db == nil || a.sessionID == "" || a.session.isForeign() {
 		return nil
 	}
-	session, err := a.db.ReadSession(a.ctx, a.sessionID)
-	if err != nil && err.Error() != "session not found" {
-		return fmt.Errorf("failed to read session: %w", err)
+	a.session.ioMu.Lock()
+	defer a.session.ioMu.Unlock()
+	record := a.session.compactionRecord()
+	if record == nil {
+		return nil
 	}
-	if session == nil {
-		session = storage.NewAgentSession(a.sessionID, a.userID, "default-agent")
-		if cerr := a.db.CreateSession(a.ctx, session); cerr != nil {
-			return fmt.Errorf("failed to create session: %w", cerr)
-		}
+	session, err := a.readOrCreateSession()
+	if err != nil {
+		return err
+	}
+	if session.UserID == "" {
+		session.UserID = a.userID
 	}
 	if session.SessionData == nil {
 		session.SessionData = make(map[string]interface{})
 	}
-	session.SessionData[sessionDataCompactionKey] = compaction.RecordToMap(a.compactionRecord)
+	session.SessionData[sessionDataCompactionKey] = compaction.RecordToMap(record)
 	session.UpdatedAt = time.Now().Unix()
 	return a.db.UpdateSession(a.ctx, session)
-}
-
-// loadCompaction restores the record in force from a stored session.
-func (a *Agent) loadCompaction(session *storage.AgentSession) {
-	if a.compactor == nil || session == nil || session.SessionData == nil {
-		return
-	}
-	a.compactionRecord = compaction.RecordFromValue(session.SessionData[sessionDataCompactionKey])
 }
 
 // locateRunMessage maps an index into the history built by
@@ -219,42 +211,45 @@ func locateRunMessage(runs []*storage.AgentRun, idx int) (int, int) {
 	return len(runs), 0
 }
 
-// Compact folds this session's history now, without waiting for the size
+// Compact folds the history of the agent's own session now, without waiting for the size
 // trigger (port of Python Agent.compact). A decline is reported in the
 // result's Status/Message with a nil error.
 func (a *Agent) Compact(ctx context.Context) (*compaction.Result, error) {
 	if a.compactor == nil {
 		return &compaction.Result{Status: compaction.StatusNotEnabled, Message: "Compaction is not enabled on this agent."}, nil
 	}
-	if ctx == nil {
-		ctx = a.ctx
+	run, release := a.fork(nil)
+	defer release()
+	if ctx != nil {
+		run.ctx = ctx
 	}
-	if len(a.messages) == 0 {
+	run.openSession()
+	seen := run.session.history()
+	if len(seen.messages) == 0 {
 		return &compaction.Result{Status: compaction.StatusNoHistory, Message: "There is no history to compact yet."}, nil
 	}
-	prev := a.ctx
-	a.ctx = ctx
-	defer func() { a.ctx = prev }()
-	res, err := a.compactor.Compact(ctx, a.messages, compaction.Options{
-		Previous: a.compactionRecord,
+	res, err := run.compactor.Compact(run.ctxOrBackground(), seen.messages, compaction.Options{
+		Previous: seen.record,
 		RunID:    a.currentRunID(),
-		Model:    a.model,
+		Model:    run.model,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if res.Compacted() {
-		a.messages = res.Kept
-		a.compactionRecord = res.Record
-		if perr := a.persistCompaction(); perr != nil {
+		run.session.fold(res, seen)
+		if perr := run.persistCompaction(); perr != nil {
 			return res, perr
 		}
 	}
 	return res, nil
 }
 
-// GetCompactionRecord returns the compaction record in force, or nil.
-func (a *Agent) GetCompactionRecord() *compaction.Record { return a.compactionRecord }
+// GetCompactionRecord returns the compaction record in force on the
+// agent's own session, or nil.
+func (a *Agent) GetCompactionRecord() *compaction.Record {
+	return a.session.compactionRecord()
+}
 
 // GetCompactionStats returns the running compaction totals for this agent.
 func (a *Agent) GetCompactionStats() compaction.Stats {

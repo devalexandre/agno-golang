@@ -211,6 +211,10 @@ type RunResponse struct {
 	// TODO: implement images, videos, audio, response_audio, citations, extra_data
 }
 
+// GuardrailText returns the text output guardrails inspect. It implements
+// guardrails.TextProvider.
+func (r RunResponse) GuardrailText() string { return r.TextContent }
+
 // RunStatus is the state of a run (mirrors Python agno.run.base.RunStatus).
 type RunStatus string
 

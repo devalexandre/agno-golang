@@ -49,6 +49,9 @@ type RunOptions struct {
 	SmartMemoryManager *SmartMemoryManagerOptions
 	// RunID sets the ID of this run (used by Agent.CancelRun). Generated when nil.
 	RunID *string
+
+	// OnInput receives the checked input of the run; see WithOnInput.
+	OnInput func(input string)
 }
 
 // WithStream enables streaming response

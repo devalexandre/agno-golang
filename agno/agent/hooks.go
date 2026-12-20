@@ -86,7 +86,11 @@ func (h *guardrailHook) RunHook(ctx context.Context, args *HookArgs) error {
 		if oc, ok := h.g.(guardrails.OutputChecker); ok {
 			out := guardrails.NewOutput(args.Output.TextContent)
 			if err = oc.CheckOutput(ctx, out); err == nil {
-				args.Output.TextContent = out.Content
+				if args.Agent != nil {
+					err = args.Agent.rewriteOutput(args.Output, out.Content)
+				} else {
+					args.Output.TextContent = out.Content
+				}
 			}
 		} else {
 			err = h.g.Check(ctx, guardrails.NewOutput(args.Output.TextContent))

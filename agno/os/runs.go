@@ -117,9 +117,12 @@ type runSpec struct {
 	sessionID     string
 	userID        string
 	message       string
-	stream        bool
-	background    bool
-	auth          *RunAuthorization
+	// checksInput is set when the component may reject or rewrite the message.
+	// The stored run then gets its input from recordRunInput, not from message.
+	checksInput bool
+	stream      bool
+	background  bool
+	auth        *RunAuthorization
 	// execute runs the component, publishing events through emit. It must
 	// return the final content and metrics.
 	execute func(ctx context.Context, rs *runEventStream, emit func(map[string]interface{})) (interface{}, map[string]interface{}, error)
@@ -182,9 +185,13 @@ func (os *AgentOS) recordRunStart(ctx context.Context, sp *runSpec) {
 			s.AgentID = sp.componentID
 		}
 	}
+	input := sp.message
+	if sp.checksInput {
+		input = ""
+	}
 	run := &RunRecord{
 		RunID: sp.runID, RunIndex: len(s.Runs), SessionID: sp.sessionID, UserID: sp.userID,
-		Status: string(models.RunStatusRunning), RunInput: sp.message, CreatedAt: now, UpdatedAt: now,
+		Status: string(models.RunStatusRunning), RunInput: input, CreatedAt: now, UpdatedAt: now,
 	}
 	switch sp.componentType {
 	case "teams":
@@ -198,6 +205,29 @@ func (os *AgentOS) recordRunStart(ctx context.Context, sp *runSpec) {
 	s.UpdatedAt = now
 	if err := db.UpsertSession(ctx, s); err != nil {
 		log.Printf("AgentOS: failed to record run %s: %v", sp.runID, err)
+	}
+}
+
+// recordRunInput stores the input of a run once the component accepted it.
+func (os *AgentOS) recordRunInput(sp *runSpec, input string) {
+	db := os.primaryDB()
+	if db == nil {
+		return
+	}
+	ctx := context.Background()
+	os.sessionMu.Lock()
+	defer os.sessionMu.Unlock()
+	s, _ := db.GetSession(ctx, sp.sessionID)
+	if s == nil {
+		return
+	}
+	for _, r := range s.Runs {
+		if r.RunID == sp.runID {
+			r.RunInput = input
+		}
+	}
+	if err := db.UpsertSession(ctx, s); err != nil {
+		log.Printf("AgentOS: failed to record the input of run %s: %v", sp.runID, err)
 	}
 }
 
@@ -532,14 +562,23 @@ func (os *AgentOS) agentRunsHandler(c *gin.Context) {
 	}
 
 	sp := os.buildRunSpec(c, req, "agents", agentID, target.GetName(), true)
+	sp.checksInput = target.ChecksInput()
 	sp.execute = func(ctx context.Context, rs *runEventStream, emit func(map[string]interface{})) (interface{}, map[string]interface{}, error) {
 		emit(sp.baseEvent("RunStarted"))
 		start := time.Now()
+		opts := []interface{}{agent.WithRunID(sp.runID), agent.WithSessionID(sp.sessionID)}
+		if sp.userID != "" {
+			opts = append(opts, agent.WithUserID(sp.userID))
+		}
+		if sp.checksInput {
+			opts = append(opts, agent.WithOnInput(func(input string) { os.recordRunInput(sp, input) }))
+		}
+		// Propagate an OS cancellation to the agent's own run tracking.
+		stop := context.AfterFunc(ctx, func() { target.CancelRun(sp.runID) })
+		defer stop()
 		if sp.stream && len(mediaOpts) == 0 {
-			// RunStream has no run options: cancellation stops the stream at
-			// the next chunk.
 			var full strings.Builder
-			err := target.RunStream(sp.message, func(chunk []byte) error {
+			resp, err := target.RunStreamWithResponse(sp.message, func(chunk []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -550,22 +589,23 @@ func (os *AgentOS) agentRunsHandler(c *gin.Context) {
 				ev["reasoning_content"] = ""
 				emit(ev)
 				return nil
-			})
+			}, opts...)
 			if err == nil && ctx.Err() != nil {
 				err = ctx.Err()
 			}
-			return full.String(), metricsMap(runCompletedMetrics(nil, start)), err
-		}
-		opts := []interface{}{agent.WithRunID(sp.runID), agent.WithSessionID(sp.sessionID)}
-		if sp.userID != "" {
-			opts = append(opts, agent.WithUserID(sp.userID))
+			if err == nil && resp.IsPaused() {
+				// A paused run has not completed.
+				err = &agent.RunPausedError{Response: resp}
+			}
+			content := full.String()
+			if err == nil {
+				content = resp.TextContent // post-hooks may have changed it
+			}
+			return content, metricsMap(runCompletedMetrics(&resp, start)), err
 		}
 		for _, o := range mediaOpts {
 			opts = append(opts, o)
 		}
-		// Propagate an OS cancellation to the agent's own run tracking.
-		stop := context.AfterFunc(ctx, func() { target.CancelRun(sp.runID) })
-		defer stop()
 		resp, err := target.Run(sp.message, opts...)
 		if err == nil && resp.Status == models.RunStatusCancelled {
 			err = context.Canceled

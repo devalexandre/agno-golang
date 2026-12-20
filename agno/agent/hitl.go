@@ -77,6 +77,8 @@ type pausedRun struct {
 	Tools        []*models.ToolExecution  `json:"tools"`
 	Requirements []*models.RunRequirement `json:"requirements"`
 	CreatedAt    int64                    `json:"created_at"`
+	// AddHistory keeps the run's effective history setting for ContinueRun.
+	AddHistory *bool `json:"add_history,omitempty"`
 }
 
 // hitlTool intercepts calls to methods with HITL flags.
@@ -216,7 +218,6 @@ func (a *Agent) wrapHITLTool(t toolkit.Tool) toolkit.Tool {
 }
 
 func (a *Agent) setupHITL(config AgentConfig) {
-	a.pausedRuns = map[string]*pausedRun{}
 	a.preRunHooks = config.PreRunHooks
 	a.postRunHooks = config.PostRunHooks
 	a.approvalStore = config.ApprovalStore
@@ -231,31 +232,22 @@ func (a *Agent) setupHITL(config AgentConfig) {
 }
 
 func (a *Agent) currentHITL() *hitlRecorder {
-	a.hitlMu.Lock()
-	defer a.hitlMu.Unlock()
-	return a.hitl
+	if a.currentRun == nil {
+		return nil
+	}
+	return a.currentRun.hitl.Load()
 }
 
 // beginHITL starts recording tool calls for a model invocation.
 func (a *Agent) beginHITL() *hitlRecorder {
-	parent := a.ctx
-	if parent == nil {
-		parent = context.Background()
-	}
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancel(a.ctxOrBackground())
 	rec := &hitlRecorder{ctx: ctx, cancel: cancel}
-	a.hitlMu.Lock()
-	a.hitl = rec
-	a.hitlMu.Unlock()
+	a.currentRun.hitl.Store(rec)
 	return rec
 }
 
 func (a *Agent) endHITL(rec *hitlRecorder) {
-	a.hitlMu.Lock()
-	if a.hitl == rec {
-		a.hitl = nil
-	}
-	a.hitlMu.Unlock()
+	a.currentRun.hitl.CompareAndSwap(rec, nil)
 	rec.cancel()
 }
 
@@ -319,7 +311,9 @@ func (a *Agent) pauseRun(prompt string, messages []models.Message, executed, pau
 	}
 	a.createRequiredApproval(runID, paused, reqs)
 
+	addHistory := a.addHistoryToMessages
 	st := &pausedRun{
+		AddHistory:   &addHistory,
 		RunID:        runID,
 		SessionID:    a.sessionID,
 		UserID:       a.userID,
@@ -515,12 +509,9 @@ func (a *Agent) applyApprovalGate(st *pausedRun) error {
 // --- persistence ---
 
 func (a *Agent) savePausedRun(st *pausedRun) error {
-	a.hitlMu.Lock()
-	if a.pausedRuns == nil {
-		a.pausedRuns = map[string]*pausedRun{}
-	}
-	a.pausedRuns[st.RunID] = st
-	a.hitlMu.Unlock()
+	a.shared.pausedMu.Lock()
+	a.shared.pausedRuns[st.RunID] = st
+	a.shared.pausedMu.Unlock()
 	return a.updatePausedRunsInDB(st.SessionID, func(m map[string]interface{}) error {
 		raw, err := json.Marshal(st)
 		if err != nil {
@@ -536,9 +527,9 @@ func (a *Agent) savePausedRun(st *pausedRun) error {
 }
 
 func (a *Agent) deletePausedRun(st *pausedRun) {
-	a.hitlMu.Lock()
-	delete(a.pausedRuns, st.RunID)
-	a.hitlMu.Unlock()
+	a.shared.pausedMu.Lock()
+	delete(a.shared.pausedRuns, st.RunID)
+	a.shared.pausedMu.Unlock()
 	if err := a.updatePausedRunsInDB(st.SessionID, func(m map[string]interface{}) error {
 		delete(m, st.RunID)
 		return nil
@@ -572,6 +563,8 @@ func (a *Agent) updatePausedRunsInDB(sessionID string, mutate func(map[string]in
 	if a.db == nil || sessionID == "" {
 		return nil
 	}
+	a.session.ioMu.Lock()
+	defer a.session.ioMu.Unlock()
 	session, exists := a.readSessionForUpdate(sessionID)
 	if session.SessionData == nil {
 		session.SessionData = map[string]interface{}{}
@@ -597,9 +590,9 @@ func (a *Agent) updatePausedRunsInDB(sessionID string, mutate func(map[string]in
 }
 
 func (a *Agent) loadPausedRun(runID, sessionID string) (*pausedRun, error) {
-	a.hitlMu.Lock()
-	st, ok := a.pausedRuns[runID]
-	a.hitlMu.Unlock()
+	a.shared.pausedMu.Lock()
+	st, ok := a.shared.pausedRuns[runID]
+	a.shared.pausedMu.Unlock()
 	if ok {
 		return st, nil
 	}
@@ -701,20 +694,35 @@ func (a *Agent) ContinueRun(ctx context.Context, run interface{}, requirements .
 	}
 	given = append(given, requirements...)
 
-	if ctx != nil {
-		prev := a.ctx
-		merged, cancel := context.WithCancel(prev)
-		stop := context.AfterFunc(ctx, cancel)
-		a.ctx = merged
-		defer func() {
-			stop()
-			cancel()
-			a.ctx = prev
-		}()
+	// The run resumes in the session, and for the user, that started it.
+	options := &RunOptions{RunID: &runID}
+	if sessionID != "" {
+		options.SessionID = &sessionID
+	}
+	st, loadErr := a.loadPausedRun(runID, sessionID)
+	if loadErr == nil {
+		if st.SessionID != "" {
+			options.SessionID = &st.SessionID
+		}
+		if st.UserID != "" {
+			options.UserID = &st.UserID
+		}
+		options.AddHistoryToContext = st.AddHistory
 	}
 
-	return a.executeRun(&RunOptions{RunID: &runID}, func() (models.RunResponse, error) {
-		return a.continueRun(runID, sessionID, given)
+	var parent context.Context
+	if ctx != nil {
+		merged, cancel := context.WithCancel(a.ctxOrBackground())
+		defer cancel()
+		defer context.AfterFunc(ctx, cancel)()
+		parent = merged
+	}
+
+	return a.executeRun(parent, options, func(run *Agent) (models.RunResponse, error) {
+		if loadErr != nil {
+			return models.RunResponse{}, fmt.Errorf("continue run %s: %w", runID, loadErr)
+		}
+		return run.continueRun(st, given)
 	})
 }
 
@@ -830,11 +838,7 @@ func isRejected(te *models.ToolExecution) bool {
 	return te.Confirmed != nil && !*te.Confirmed
 }
 
-func (a *Agent) continueRun(runID, sessionID string, given []*models.RunRequirement) (models.RunResponse, error) {
-	st, err := a.loadPausedRun(runID, sessionID)
-	if err != nil {
-		return models.RunResponse{}, fmt.Errorf("continue run %s: %w", runID, err)
-	}
+func (a *Agent) continueRun(st *pausedRun, given []*models.RunRequirement) (models.RunResponse, error) {
 	if a.currentRun != nil {
 		a.currentRun.prompt = st.Prompt
 	}
@@ -868,7 +872,7 @@ func (a *Agent) continueRun(runID, sessionID string, given []*models.RunRequirem
 
 	// Resolve the paused calls.
 	for _, req := range st.Requirements {
-		a.resolvePausedCall(runID, req.ToolExecution)
+		a.resolvePausedCall(st.RunID, req.ToolExecution)
 	}
 
 	messages := append(append([]models.Message(nil), st.Messages...), toolCallMessages(st.Tools)...)
@@ -1029,24 +1033,6 @@ func (a *Agent) resumeModelLoop(st *pausedRun, messages []models.Message) (model
 // completeHITLRun finishes a run that went through the HITL machinery:
 // storage, memory, history, output formatting, output guardrails and post-hooks.
 func (a *Agent) completeHITLRun(prompt, content string, messages []models.Message, model string, tes []*models.ToolExecution, reqs []*models.RunRequirement) (models.RunResponse, error) {
-	if a.db != nil {
-		if err := a.saveRun(prompt, content, messages); err != nil && a.debug {
-			fmt.Printf("Warning: Failed to save run: %v\n", err)
-		}
-	}
-	if a.memory != nil {
-		if err := a.processMemories(prompt, content); err != nil && a.debug {
-			fmt.Printf("Warning: Failed to process memories: %v\n", err)
-		}
-	}
-	if a.addHistoryToMessages {
-		a.messages = append(a.messages,
-			models.Message{Role: models.TypeUserRole, Content: prompt},
-			models.Message{Role: models.TypeAssistantRole, Content: content},
-		)
-		a.trimHistory()
-	}
-
 	parsed, err := a.ApplyOutputFormatting(content)
 	if err != nil {
 		return models.RunResponse{}, err
@@ -1067,18 +1053,24 @@ func (a *Agent) completeHITLRun(prompt, content string, messages []models.Messag
 		ToolExecutions: tes,
 		CreatedAt:      time.Now().Unix(),
 	}
-	if len(a.outputGuardrails) > 0 {
-		if err := RunGuardrails(a.ctx, a.outputGuardrails, resp); err != nil {
-			return models.RunResponse{}, fmt.Errorf("output validation failed: %w", err)
-		}
-	}
-	for i, hook := range a.postHooks {
-		if err := hook(a.ctx, &resp); err != nil {
-			return models.RunResponse{}, fmt.Errorf("post-hook %d failed: %w", i, err)
-		}
-	}
-	if err := a.runPostRunHooks(&resp); err != nil {
+	if err := a.checkOutput(&resp); err != nil {
 		return models.RunResponse{}, err
+	}
+	if a.db != nil {
+		if err := a.saveRun(prompt, resp.TextContent, messages); err != nil && a.debug {
+			fmt.Printf("Warning: Failed to save run: %v\n", err)
+		}
+	}
+	if a.memory != nil {
+		if err := a.processMemories(prompt, resp.TextContent); err != nil && a.debug {
+			fmt.Printf("Warning: Failed to process memories: %v\n", err)
+		}
+	}
+	if a.addHistoryToMessages {
+		a.appendHistory(
+			models.Message{Role: models.TypeUserRole, Content: prompt},
+			models.Message{Role: models.TypeAssistantRole, Content: resp.TextContent},
+		)
 	}
 	return resp, nil
 }

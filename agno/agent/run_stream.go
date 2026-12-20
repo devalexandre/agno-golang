@@ -50,25 +50,30 @@ func (a *Agent) RunStream(prompt string, fn func([]byte) error) error {
 // returns a response with Status PAUSED and its Requirements; continue it with
 // ContinueRun. The paused state is kept in memory, and in the session DB when
 // the agent has a DB and a session ID.
+//
+// Hooks and guardrails run as in Run. With OutputGuardrails, or guardrails in
+// PostRunHooks, fn receives the text only after they approve the whole answer,
+// as they rewrote it. Without them it is streamed live, so a failing post-hook
+// ends the run with an error after fn has already received the text.
 func (a *Agent) RunStreamWithResponse(prompt string, fn func([]byte) error, opts ...interface{}) (models.RunResponse, error) {
 	options := applyRunOptions(opts)
-	return a.executeRun(options, func() (models.RunResponse, error) {
-		return a.runStream(prompt, fn, options)
+	return a.executeRun(nil, options, func(run *Agent) (models.RunResponse, error) {
+		return run.runStream(prompt, fn, options)
 	})
 }
 
 func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOptions) (models.RunResponse, error) {
-	if options.SessionID != nil {
-		a.sessionID = *options.SessionID
+	prompt, err := a.checkInput(prompt, options.Metadata)
+	if err != nil {
+		return models.RunResponse{}, err
 	}
-	if options.UserID != nil {
-		a.userID = *options.UserID
-	}
-	if a.currentRun != nil {
-		a.currentRun.prompt = prompt
-	}
+	a.acceptInput(prompt, options)
 
 	messages := a.prepareMessages(prompt, nil)
+
+	// Output guardrails must approve the text before anyone sees it.
+	holdOutput := a.holdsOutput()
+	var held [][]byte
 
 	var fullResponse strings.Builder
 	callOpts := []models.Option{
@@ -76,6 +81,10 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOpti
 		models.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
 			fullResponse.Write(chunk)
 			if fn == nil {
+				return nil
+			}
+			if holdOutput {
+				held = append(held, append([]byte(nil), chunk...))
 				return nil
 			}
 			return fn(chunk)
@@ -89,7 +98,7 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOpti
 	hitlRec := a.beginHITL()
 	defer a.endHITL(hitlRec)
 
-	err := a.model.InvokeStream(hitlRec.ctx, messages, callOpts...)
+	err = a.model.InvokeStream(hitlRec.ctx, messages, callOpts...)
 	if hitlRec.interrupted() {
 		return a.handleInterrupt(hitlRec, prompt, messages)
 	}
@@ -102,29 +111,11 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOpti
 		responseContent = shown
 	}
 
-	if a.db != nil {
-		if saveErr := a.saveRun(prompt, responseContent, messages); saveErr != nil && a.debug {
-			fmt.Printf("Warning: Failed to save run: %v\n", saveErr)
-		}
-	}
-	if a.memory != nil {
-		if memErr := a.processMemories(prompt, responseContent); memErr != nil && a.debug {
-			fmt.Printf("Warning: Failed to process memories: %v\n", memErr)
-		}
-	}
-	if a.addHistoryToMessages {
-		a.messages = append(a.messages,
-			models.Message{Role: "user", Content: prompt},
-			models.Message{Role: "assistant", Content: responseContent},
-		)
-		a.trimHistory()
-	}
-
 	hitlRec.mu.Lock()
 	executed := append([]*models.ToolExecution(nil), hitlRec.executed...)
 	hitlRec.mu.Unlock()
 
-	return models.RunResponse{
+	resp := models.RunResponse{
 		TextContent:    responseContent,
 		ContentType:    "text",
 		Event:          "RunResponse",
@@ -134,5 +125,34 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOpti
 		Model:          a.model.GetID(),
 		ToolExecutions: executed,
 		CreatedAt:      time.Now().Unix(),
-	}, nil
+	}
+	if err := a.checkOutput(&resp); err != nil {
+		return models.RunResponse{}, err
+	}
+	if a.db != nil {
+		if saveErr := a.saveRun(prompt, resp.TextContent, messages); saveErr != nil && a.debug {
+			fmt.Printf("Warning: Failed to save run: %v\n", saveErr)
+		}
+	}
+	if a.memory != nil {
+		if memErr := a.processMemories(prompt, resp.TextContent); memErr != nil && a.debug {
+			fmt.Printf("Warning: Failed to process memories: %v\n", memErr)
+		}
+	}
+	if a.addHistoryToMessages {
+		a.appendHistory(
+			models.Message{Role: "user", Content: prompt},
+			models.Message{Role: "assistant", Content: resp.TextContent},
+		)
+	}
+
+	if len(held) > 0 && resp.TextContent != responseContent {
+		held = [][]byte{[]byte(resp.TextContent)}
+	}
+	for _, chunk := range held {
+		if err := fn(chunk); err != nil {
+			return models.RunResponse{}, err
+		}
+	}
+	return resp, nil
 }

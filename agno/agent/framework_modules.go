@@ -154,8 +154,23 @@ func attachRunMetrics(resp *models.RunResponse, m *metrics.RunMetrics) {
 	}
 }
 
-// RunMetrics returns the typed metrics of the run in progress (nil when idle).
-func (a *Agent) RunMetrics() *metrics.RunMetrics { return a.currentRunMetrics() }
+// RunMetrics returns the typed metrics of the run in progress. It is nil when
+// the agent is idle, and when several runs are in progress, since the agent
+// cannot tell which one is meant; use RunResponse.RunMetrics then.
+func (a *Agent) RunMetrics() *metrics.RunMetrics {
+	if a.currentRun != nil {
+		return a.currentRun.metrics
+	}
+	a.shared.runMu.Lock()
+	defer a.shared.runMu.Unlock()
+	if len(a.shared.activeRuns) != 1 {
+		return nil
+	}
+	for _, active := range a.shared.activeRuns {
+		return active.agent.currentRunMetrics()
+	}
+	return nil
+}
 
 // FileSystemTools returns the toolkits built for AgentConfig.FileSystems.
 func (a *Agent) FileSystemTools() []*fs.Tools {
