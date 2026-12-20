@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
@@ -29,23 +31,15 @@ func TestMain(m *testing.M) {
 }
 
 func runServer() error {
+	return elicitationServer().Run(context.Background(), &mcp.StdioTransport{})
+}
+
+// elicitationServer asks through InputRequests, which the SDK also turns into
+// elicitation/create for clients older than 2026-07-28.
+func elicitationServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "self-reported", Version: "1"}, nil)
-	tool := func(name string, ask func(context.Context, *mcp.CallToolRequest) (*mcp.ElicitResult, error)) {
-		s.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object"}},
-			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				res, err := ask(ctx, req)
-				if err != nil {
-					if name == "signin" {
-						return nil, err // the protocol error that asks for a page
-					}
-					return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil
-				}
-				b, _ := json.Marshal(res)
-				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil
-			})
-	}
-	tool("book", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.ElicitResult, error) {
-		return req.Session.Elicit(ctx, &mcp.ElicitParams{Message: "Which room?", RequestedSchema: map[string]any{
+	for name, question := range map[string]*mcp.ElicitParams{
+		"book": {Message: "Which room?", RequestedSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"room":   map[string]any{"type": "string", "enum": []any{"s", "l"}, "enumNames": []any{"Small", "Large"}},
@@ -53,18 +47,28 @@ func runServer() error {
 				"notes":  map[string]any{"type": "string", "default": "none"},
 			},
 			"required": []any{"room", "people"},
-		}})
-	})
-	tool("link", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.ElicitResult, error) {
-		return req.Session.Elicit(ctx, &mcp.ElicitParams{Mode: "url", Message: "Sign in", URL: "https://example.com/login", ElicitationID: "1"})
-	})
-	tool("badlink", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.ElicitResult, error) {
-		return req.Session.Elicit(ctx, &mcp.ElicitParams{Mode: "url", Message: "Open", URL: "file:///etc/passwd", ElicitationID: "2"})
-	})
-	tool("signin", func(context.Context, *mcp.CallToolRequest) (*mcp.ElicitResult, error) {
-		return nil, mcp.URLElicitationRequiredError([]*mcp.ElicitParams{{Mode: "url", Message: "Sign in", URL: "https://example.com/login", ElicitationID: "3"}})
-	})
-	return s.Run(context.Background(), &mcp.StdioTransport{})
+		}},
+		"link":    {Mode: "url", Message: "Sign in", URL: "https://example.com/login", ElicitationID: "1"},
+		"badlink": {Mode: "url", Message: "Open", URL: "file:///etc/passwd", ElicitationID: "2"},
+	} {
+		s.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object"}},
+			func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				answer, ok := req.Params.InputResponses["q"]
+				if !ok {
+					return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{"q": question}}, nil
+				}
+				b, err := json.Marshal(answer)
+				if err != nil {
+					return nil, err
+				}
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil
+			})
+	}
+	s.AddTool(&mcp.Tool{Name: "signin", InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return nil, mcp.URLElicitationRequiredError([]*mcp.ElicitParams{{Mode: "url", Message: "Sign in", URL: "https://example.com/login", ElicitationID: "3"}})
+		})
+	return s
 }
 
 func connectElicitation(t *testing.T, form, link ElicitationHandler) *MCPTool {
@@ -192,6 +196,40 @@ func TestURLElicitation(t *testing.T) {
 	link = ""
 	if _, err := call(t, tool, "badlink"); err == nil || link != "" {
 		t.Fatalf("a file address reached the user: %q %v", link, err)
+	}
+}
+
+// The question reaches the user both ways: as elicitation/create in a stateful
+// session (2025-11-25) and inside the result of the call (2026-07-28).
+func TestElicitationInBothProtocols(t *testing.T) {
+	for version, stateless := range map[string]bool{"2025-11-25": false, "2026-07-28": true} {
+		srv := elicitationServer()
+		ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv },
+			&mcp.StreamableHTTPOptions{Stateless: stateless}))
+		t.Cleanup(ts.Close)
+		for want, a := range map[string]ElicitationAnswer{
+			"accept":  AcceptElicitation(map[string]any{"room": "s", "people": 1}),
+			"decline": DeclineElicitation(),
+		} {
+			tool, err := NewMCPToolWithTransport("hotel", &mcp.StreamableClientTransport{Endpoint: ts.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tool.OnElicitation(answer(a))
+			tool.OnURLElicitation(answer(a))
+			if err := tool.Connect(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { tool.Close() })
+			if got := tool.session.InitializeResult().ProtocolVersion; got != version {
+				t.Fatalf("stateless=%v negotiated %s, want %s", stateless, got, version)
+			}
+			for _, name := range []string{"book", "link"} {
+				if out, err := call(t, tool, name); err != nil || !strings.Contains(out, want) {
+					t.Errorf("%s %s %s: %q %v", version, name, want, out, err)
+				}
+			}
+		}
 	}
 }
 
