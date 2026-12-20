@@ -72,7 +72,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	run, err := ag.Run(ctx, "How many keyboards do we have in stock?")
+	run, err := ag.Run("How many keyboards do we have in stock?")
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -273,7 +274,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Mes
 
 	// Handle streaming
 	if callOptions.StreamingFunc != nil {
-		return c.createStreamingCompletion(ctx, params, callOptions, maptools)
+		return c.createStreamingCompletion(ctx, messages, params, callOptions, maptools)
 	}
 
 	// Make the request
@@ -346,64 +347,10 @@ func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Mes
 		result.Choices = choices
 	}
 
-	// Handle tool calls first if present
-	var responseTools []models.Message
-	if len(result.Choices) > 0 && len(result.Choices[0].Message.ToolCalls) > 0 {
-		debugmod := ctx.Value(models.DebugKey)
-		if debugmod != nil && debugmod.(bool) {
-			fmt.Printf("DEBUG: Found %d tool calls with finish reason: %s\n", len(result.Choices[0].Message.ToolCalls), result.Choices[0].FinishReason)
-		}
-
-		// Add assistant message with tool calls
-		responseTools = append(responseTools, models.Message{
-			Role:      models.TypeAssistantRole,
-			Content:   result.Choices[0].Message.Content,
-			ToolCalls: result.Choices[0].Message.ToolCalls,
-		})
-
-		// Execute tools and add responses
-		for i, tc := range result.Choices[0].Message.ToolCalls {
-			if debugmod != nil && debugmod.(bool) {
-				fmt.Printf("DEBUG: Executing tool %d - %s with args: %s\n", i, tc.Function.Name, tc.Function.Arguments)
-			}
-
-			var toolResponse string
-			if tool, ok := maptools[tc.Function.Name]; ok {
-				resTool, err := tool.Execute(tc.Function.Name, []byte(tc.Function.Arguments))
-				if err != nil {
-					toolResponse = fmt.Sprintf("Error executing tool: %v", err)
-				} else {
-					switch v := resTool.(type) {
-					case string:
-						toolResponse = v
-					default:
-						jsonBytes, _ := json.Marshal(v)
-						toolResponse = string(jsonBytes)
-					}
-				}
-			} else {
-				toolResponse = fmt.Sprintf("Tool %s not found", tc.Function.Name)
-			}
-
-			// Add tool response message
-			responseTools = append(responseTools, models.Message{
-				ToolCallID: &tc.ID,
-				Role:       models.TypeToolRole,
-				Content:    toolResponse,
-			})
-		}
-	}
-
-	// Add tool responses to messages for reasoning context
-	allMessages := messages
-	if len(responseTools) > 0 {
-		allMessages = append(allMessages, responseTools...)
-	}
-
 	// For reasoning models, the response already contains reasoning content
 	// No need for separate processing since we set ReasoningEffort in params
 
-	// Process tool calls if present and not using reasoning
+	// Run the requested tools and continue the conversation with their results
 	if len(result.Choices) > 0 && len(result.Choices[0].Message.ToolCalls) > 0 {
 		return c.processToolCalls(ctx, messages, result, maptools, callOptions)
 	}
@@ -458,17 +405,7 @@ func (c *Client) StreamChatCompletion(ctx context.Context, messages []models.Mes
 	return err
 }
 
-func (c *Client) createStreamingCompletion(ctx context.Context, params openai.ChatCompletionNewParams, callOptions *models.CallOptions, maptools map[string]toolkit.Tool) (*CompletionResponse, error) {
-	// For streaming, we'll use a simplified message reconstruction approach
-	// since extracting from the complex OpenAI message unions is tricky
-	// Most common case is a single user message for tools
-	originalMessages := []models.Message{
-		{
-			Role:    models.TypeUserRole,
-			Content: "User query requiring tool usage",
-		},
-	}
-
+func (c *Client) createStreamingCompletion(ctx context.Context, messages []models.Message, params openai.ChatCompletionNewParams, callOptions *models.CallOptions, maptools map[string]toolkit.Tool) (*CompletionResponse, error) {
 	// Enable streaming using the official client streaming method
 	stream := c.client.Chat.Completions.NewStreaming(ctx, params)
 	defer stream.Close()
@@ -492,23 +429,25 @@ func (c *Client) createStreamingCompletion(ctx context.Context, params openai.Ch
 			}
 		}
 
-		// Handle tool calls when they're finished
-		if tool, ok := acc.JustFinishedToolCall(); ok {
-			// Convert finished tool call to our format
-			toolCall := tools.ToolCall{
-				ID:   tool.ID,
-				Type: "function",
-				Function: tools.FunctionCall{
-					Name:      tool.Name,
-					Arguments: tool.Arguments,
-				},
-			}
-			currentToolCalls = append(currentToolCalls, toolCall)
-		}
 	}
 
 	if err := stream.Err(); err != nil {
 		return nil, err
+	}
+
+	// Read the tool calls once the stream ends. JustFinishedToolCall misses
+	// parallel calls, and calls in chunks that also carry an empty content.
+	if len(acc.Choices) > 0 {
+		for _, tc := range acc.Choices[0].Message.ToolCalls {
+			currentToolCalls = append(currentToolCalls, tools.ToolCall{
+				ID:   tc.ID,
+				Type: "function",
+				Function: tools.FunctionCall{
+					Name:      tc.Function.Name,
+					Arguments: tc.Function.Arguments,
+				},
+			})
+		}
 	}
 
 	// If we have tool calls, process them after streaming is complete
@@ -533,7 +472,7 @@ func (c *Client) createStreamingCompletion(ctx context.Context, params openai.Ch
 	// If there are tool calls, process them and continue the conversation
 	if len(currentToolCalls) > 0 {
 		result.Choices[0].FinishReason = "tool_calls"
-		return c.processToolCalls(ctx, originalMessages, result, maptools, callOptions)
+		return c.processToolCalls(ctx, messages, result, maptools, callOptions)
 	}
 
 	return result, nil
@@ -573,11 +512,9 @@ func (c *Client) processToolCalls(ctx context.Context, originalMessages []models
 		fmt.Printf("DEBUG: processToolCalls - Processing %d tool calls\n", len(resp.Choices[0].Message.ToolCalls))
 	}
 
-	// Store the original tool calls for the response
-	originalToolCalls := resp.Choices[0].Message.ToolCalls
-
-	// Add assistant message with tool calls
-	newMessages := append(originalMessages, models.Message{
+	// Add assistant message with tool calls. Clip makes append copy, so the
+	// caller's messages are never written to.
+	newMessages := append(slices.Clip(originalMessages), models.Message{
 		Role:      models.TypeAssistantRole,
 		Content:   resp.Choices[0].Message.Content,
 		ToolCalls: resp.Choices[0].Message.ToolCalls,
@@ -590,17 +527,19 @@ func (c *Client) processToolCalls(ctx context.Context, originalMessages []models
 	}
 
 	toolResponses := make([]string, len(toolCalls))
+	toolResults := make([]models.ToolResult, len(toolCalls))
 
 	execOne := func(i int, tc tools.ToolCall) {
 		if debugmod != nil && debugmod.(bool) {
 			fmt.Printf("DEBUG: Executing tool %d - %s with args: %s\n", i, tc.Function.Name, tc.Function.Arguments)
 		}
 
-		var toolResponse string
+		var toolResponse, toolError string
 		if tool, ok := maptools[tc.Function.Name]; ok {
 			resTool, err := tool.Execute(tc.Function.Name, []byte(tc.Function.Arguments))
 			if err != nil {
 				toolResponse = fmt.Sprintf("Error executing tool: %v", err)
+				toolError = err.Error()
 				if debugmod != nil && debugmod.(bool) {
 					fmt.Printf("DEBUG: Tool execution error: %v\n", err)
 				}
@@ -615,12 +554,19 @@ func (c *Client) processToolCalls(ctx context.Context, originalMessages []models
 			}
 		} else {
 			toolResponse = fmt.Sprintf("Tool %s not found", tc.Function.Name)
+			toolError = toolResponse
 			if debugmod != nil && debugmod.(bool) {
 				fmt.Printf("DEBUG: Tool not found: %s\n", tc.Function.Name)
 			}
 		}
 
 		toolResponses[i] = toolResponse
+		toolResults[i] = models.ToolResult{
+			ToolName:  tc.Function.Name,
+			ToolInput: tc.Function.Arguments,
+			Result:    toolResponse,
+			Error:     toolError,
+		}
 	}
 
 	if execParallel {
@@ -684,13 +630,19 @@ func (c *Client) processToolCalls(ctx context.Context, originalMessages []models
 		return nil, err
 	}
 
+	if len(finalResponse.Choices) == 0 {
+		return nil, fmt.Errorf("no choices in the response to the tool results")
+	}
+	final := &finalResponse.Choices[0].Message
+
 	if debugmod != nil && debugmod.(bool) {
-		fmt.Printf("DEBUG: Follow-up response content length: %d\n", len(finalResponse.Choices[0].Message.Content))
+		fmt.Printf("DEBUG: Follow-up response content length: %d\n", len(final.Content))
 	}
 
-	// For testing purposes, we want to return a response that shows the tool calls were made
-	// We'll merge the final response content with the original tool calls
-	finalResponse.Choices[0].Message.ToolCalls = originalToolCalls
+	// Report every call of the loop with its result. ToolResults tells the
+	// agent that the tools already ran.
+	final.ToolCalls = append(slices.Clip(toolCalls), final.ToolCalls...)
+	final.ToolResults = append(toolResults, final.ToolResults...)
 	// Accumulate the tool loop: the follow-up's usage plus this call's.
 	finalResponse.Usage.Add(resp.Usage)
 

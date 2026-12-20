@@ -112,7 +112,7 @@ agent, err := agent.NewAgent(agent.AgentConfig{
 })
 
 // Use natural language
-response, err := agent.Run(ctx, "Send a message 'Hello team!' to #general")
+response, err := agent.Run("Send a message 'Hello team!' to #general")
 ```
 
 ### Direct Tool Usage
@@ -277,31 +277,31 @@ An agent receives that error as the tool's answer.
 ### 1. Automated Notifications
 
 ```go
-agent.Run(ctx, "Send a notification to #alerts that the deployment is complete")
+agent.Run("Send a notification to #alerts that the deployment is complete")
 ```
 
 ### 2. Team Coordination
 
 ```go
-agent.Run(ctx, "Create a channel called 'sprint-planning' and invite @john and @jane")
+agent.Run("Create a channel called 'sprint-planning' and invite @john and @jane")
 ```
 
 ### 3. Information Retrieval
 
 ```go
-agent.Run(ctx, "Search for messages about 'budget' in the last week")
+agent.Run("Search for messages about 'budget' in the last week")
 ```
 
 ### 4. File Management
 
 ```go
-agent.Run(ctx, "Upload the quarterly report to #management channel")
+agent.Run("Upload the quarterly report to #management channel")
 ```
 
 ### 5. User Management
 
 ```go
-agent.Run(ctx, "Get information about user @john and check if they're online")
+agent.Run("Get information about user @john and check if they're online")
 ```
 
 ## Troubleshooting
