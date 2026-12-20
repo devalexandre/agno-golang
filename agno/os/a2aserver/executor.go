@@ -56,7 +56,7 @@ func (s *Server) send(ctx context.Context, c *call, raw json.RawMessage, emit em
 	taskID := uuid.NewString()
 	msg.TaskID = taskID
 	rec := &TaskRecord{
-		Task:        a2a.Task{ID: taskID, ContextID: contextID, Status: a2a.NewStatus(a2a.StateSubmitted, nil), History: []a2a.Message{msg}},
+		Task:        a2a.Task{ID: taskID, ContextID: contextID, Status: a2a.NewStatus(a2a.StateSubmitted, nil), History: []a2a.Message{storedMessage(c.comp, msg)}},
 		RunID:       taskID,
 		UserID:      c.userID,
 		ComponentID: c.comp.ID(),
@@ -436,7 +436,7 @@ func (s *Server) continueTask(ctx context.Context, c *call, msg a2a.Message, emi
 	}
 	waitAgain := func(note string) (*a2a.StreamResponse, error) {
 		out, err := s.update(ctx, rec.Task.ID, func(r *TaskRecord) bool {
-			r.Task.History = append(r.Task.History, msg)
+			r.Task.History = append(r.Task.History, storedMessage(c.comp, msg))
 			if note != "" {
 				r.Task.Status = a2a.NewStatus(a2a.StateInputRequired, agentMessage(r, append([]a2a.Part{a2a.TextPart(note)}, pendingParts...)...))
 			}
@@ -459,7 +459,7 @@ func (s *Server) continueTask(ctx context.Context, c *call, msg a2a.Message, emi
 		}
 	}
 	if _, err := s.update(ctx, rec.Task.ID, func(r *TaskRecord) bool {
-		r.Task.History = append(r.Task.History, msg)
+		r.Task.History = append(r.Task.History, storedMessage(c.comp, msg))
 		r.Task.Status = a2a.NewStatus(a2a.StateWorking, nil)
 		return true
 	}); err != nil {

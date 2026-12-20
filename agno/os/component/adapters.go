@@ -98,6 +98,9 @@ func (c *AgentComponent) Name() string        { return c.agent.GetName() }
 func (c *AgentComponent) Kind() Kind          { return KindAgent }
 func (c *AgentComponent) Description() string { return unexportedString(c.agent, "description") }
 
+// RedactInput implements InputRedactor.
+func (c *AgentComponent) RedactInput(text string) string { return c.agent.RedactInput(text) }
+
 func agentRunOptions(req RunRequest) []interface{} {
 	// Passed as the unnamed func type: Agent.Run type-asserts func(*RunOptions).
 	var opts []interface{}
@@ -207,6 +210,9 @@ func (c *TeamComponent) Name() string        { return c.team.GetName() }
 func (c *TeamComponent) Kind() Kind          { return KindTeam }
 func (c *TeamComponent) Description() string { return unexportedString(c.team, "description") }
 
+// RedactInput implements InputRedactor.
+func (c *TeamComponent) RedactInput(text string) string { return c.team.RedactInput(text) }
+
 func (c *TeamComponent) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -262,6 +268,9 @@ func (c *WorkflowComponent) ID() string          { return c.id }
 func (c *WorkflowComponent) Name() string        { return c.workflow.Name }
 func (c *WorkflowComponent) Kind() Kind          { return KindWorkflow }
 func (c *WorkflowComponent) Description() string { return c.workflow.Description }
+
+// RedactInput implements InputRedactor.
+func (c *WorkflowComponent) RedactInput(text string) string { return c.workflow.RedactInput(text) }
 
 func (c *WorkflowComponent) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	c.mu.Lock()
