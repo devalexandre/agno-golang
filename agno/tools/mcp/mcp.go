@@ -29,6 +29,9 @@ type MCPTool struct {
 	// Cache das ferramentas MCP descobertas dinamicamente
 	tools   map[string]*mcp.Tool
 	methods map[string]toolkit.Method
+
+	// Perguntas do servidor ao usuário (ver elicitation.go)
+	onForm, onURL ElicitationHandler
 }
 
 // NewMCPTool cria uma nova instância MCPTool
@@ -59,7 +62,7 @@ func (m *MCPTool) Connect(ctx context.Context) error {
 	m.client = mcp.NewClient(&mcp.Implementation{
 		Name:    "agno-mcp-client",
 		Version: "1.0.0",
-	}, nil)
+	}, m.clientOptions())
 
 	// Preparar comando
 	parts := strings.Fields(m.command)
@@ -108,12 +111,9 @@ func (m *MCPTool) createToolFunction(tool *mcp.Tool) interface{} {
 		}
 
 		// Chamar ferramenta usando ClientSession.CallTool
-		result, err := m.session.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      toolName,
-			Arguments: args,
-		})
+		result, err := m.callTool(context.Background(), toolName, args)
 		if err != nil {
-			return nil, fmt.Errorf("MCP tool call failed: %w", err)
+			return nil, err
 		}
 
 		// Processar resultado
@@ -272,12 +272,9 @@ func (m *MCPTool) Execute(methodName string, input json.RawMessage) (interface{}
 	}
 
 	// Chamar ferramenta usando ClientSession.CallTool
-	result, err := m.session.CallTool(context.Background(), &mcp.CallToolParams{
-		Name:      tool.Name,
-		Arguments: params,
-	})
+	result, err := m.callTool(context.Background(), tool.Name, params)
 	if err != nil {
-		return nil, fmt.Errorf("MCP tool call failed: %w", err)
+		return nil, err
 	}
 
 	// Processar resultado
