@@ -535,11 +535,16 @@ func (os *AgentOS) agentRunsHandler(c *gin.Context) {
 	sp.execute = func(ctx context.Context, rs *runEventStream, emit func(map[string]interface{})) (interface{}, map[string]interface{}, error) {
 		emit(sp.baseEvent("RunStarted"))
 		start := time.Now()
+		opts := []interface{}{agent.WithRunID(sp.runID), agent.WithSessionID(sp.sessionID)}
+		if sp.userID != "" {
+			opts = append(opts, agent.WithUserID(sp.userID))
+		}
+		// Propagate an OS cancellation to the agent's own run tracking.
+		stop := context.AfterFunc(ctx, func() { target.CancelRun(sp.runID) })
+		defer stop()
 		if sp.stream && len(mediaOpts) == 0 {
-			// RunStream has no run options: cancellation stops the stream at
-			// the next chunk.
 			var full strings.Builder
-			err := target.RunStream(sp.message, func(chunk []byte) error {
+			resp, err := target.RunStreamWithResponse(sp.message, func(chunk []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -550,22 +555,19 @@ func (os *AgentOS) agentRunsHandler(c *gin.Context) {
 				ev["reasoning_content"] = ""
 				emit(ev)
 				return nil
-			})
+			}, opts...)
 			if err == nil && ctx.Err() != nil {
 				err = ctx.Err()
 			}
-			return full.String(), metricsMap(runCompletedMetrics(nil, start)), err
-		}
-		opts := []interface{}{agent.WithRunID(sp.runID), agent.WithSessionID(sp.sessionID)}
-		if sp.userID != "" {
-			opts = append(opts, agent.WithUserID(sp.userID))
+			if err == nil && resp.IsPaused() {
+				// A paused run has not completed.
+				err = &agent.RunPausedError{Response: resp}
+			}
+			return full.String(), metricsMap(runCompletedMetrics(&resp, start)), err
 		}
 		for _, o := range mediaOpts {
 			opts = append(opts, o)
 		}
-		// Propagate an OS cancellation to the agent's own run tracking.
-		stop := context.AfterFunc(ctx, func() { target.CancelRun(sp.runID) })
-		defer stop()
 		resp, err := target.Run(sp.message, opts...)
 		if err == nil && resp.Status == models.RunStatusCancelled {
 			err = context.Canceled

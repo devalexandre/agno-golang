@@ -1,0 +1,135 @@
+package os
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/devalexandre/agno-golang/agno/agent"
+	"github.com/devalexandre/agno-golang/agno/models"
+	"github.com/devalexandre/agno-golang/agno/os/internal/hitltest"
+	"github.com/devalexandre/agno-golang/agno/tools/toolkit"
+)
+
+// streamFuncModel streams what its function returns.
+type streamFuncModel struct {
+	stubModel
+	fn func(ctx context.Context, msgs []models.Message) (string, error)
+}
+
+func (m streamFuncModel) InvokeStream(ctx context.Context, msgs []models.Message, opts ...models.Option) error {
+	call := &models.CallOptions{}
+	for _, o := range opts {
+		o(call)
+	}
+	out, err := m.fn(ctx, msgs)
+	if err != nil {
+		return err
+	}
+	return call.StreamingFunc(ctx, []byte(out))
+}
+
+func streamOS(t *testing.T, cfg agent.AgentConfig) (*AgentOS, *gin.Engine) {
+	t.Helper()
+	cfg.Context, cfg.Name = context.Background(), "streamer"
+	a, err := agent.NewAgent(cfg)
+	require.NoError(t, err)
+	return newParityOS(t, AgentOSOptions{Agents: []*agent.Agent{a}})
+}
+
+func lastEvent(t *testing.T, w *httptest.ResponseRecorder) sseEvent {
+	t.Helper()
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	events := parseSSE(w.Body.String())
+	require.NotEmpty(t, events)
+	return events[len(events)-1]
+}
+
+// A streamed run must use the session and user of the request, not the
+// agent's own session.
+func TestStreamedRunsKeepTheirSession(t *testing.T) {
+	model := streamFuncModel{fn: func(_ context.Context, msgs []models.Message) (string, error) {
+		var seen []string
+		for _, m := range msgs {
+			seen = append(seen, m.Content)
+		}
+		return strings.Join(seen, "|"), nil
+	}}
+	_, r := streamOS(t, agent.AgentConfig{Model: model, AddHistoryToMessages: true})
+	ask := func(message, session, user string) string {
+		body := map[string]interface{}{"message": message, "stream": true, "user_id": user}
+		if session != "" {
+			body["session_id"] = session
+		}
+		ev := lastEvent(t, doJSON(r, "POST", "/agents/streamer/runs", body))
+		require.Equal(t, "RunCompleted", ev.Name)
+		return ev.Data["content"].(string)
+	}
+
+	ask("alice-secret", "s-alice", "alice")
+	assert.NotContains(t, ask("hi", "s-bob", "bob"), "alice-secret")
+	assert.NotContains(t, ask("hi", "s-alice", "mallory"), "alice-secret")
+	assert.NotContains(t, ask("hi", "", ""), "alice-secret")
+	assert.Contains(t, ask("again", "s-alice", "alice"), "alice-secret", "the session's own history must be replayed")
+}
+
+// Cancelling reaches the model even when it is not producing chunks.
+func TestCancelStreamedRunWhileModelIsSilent(t *testing.T) {
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	model := streamFuncModel{fn: func(ctx context.Context, _ []models.Message) (string, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			close(stopped)
+			return "", ctx.Err()
+		case <-time.After(5 * time.Second):
+			return "too late", nil
+		}
+	}}
+	_, r := streamOS(t, agent.AgentConfig{Model: model})
+	ctx, disconnect := context.WithCancel(context.Background())
+	defer disconnect()
+	req := httptest.NewRequest("POST", "/agents/streamer/runs", strings.NewReader(`{"message":"x","stream":true}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	<-started
+	disconnect()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the model kept running after the client disconnected")
+	}
+	<-done
+}
+
+// streamingHITLModel runs the confirmation-gated tool while streaming.
+type streamingHITLModel struct{ hitltest.Model }
+
+func (m streamingHITLModel) InvokeStream(ctx context.Context, msgs []models.Message, opts ...models.Option) error {
+	_, err := m.Invoke(ctx, msgs, opts...)
+	return err
+}
+
+// A run waiting for a human must not be reported as completed.
+func TestStreamedRunThatPausesIsNotCompleted(t *testing.T) {
+	_, files, err := hitltest.NewAgent("base")
+	require.NoError(t, err)
+	_, r := streamOS(t, agent.AgentConfig{Model: streamingHITLModel{}, Tools: []toolkit.Tool{files}})
+	ev := lastEvent(t, doJSON(r, "POST", "/agents/streamer/runs", map[string]interface{}{"message": "x", "stream": true, "session_id": "s"}))
+	assert.Equal(t, "RunError", ev.Name)
+	assert.Contains(t, ev.Data["error"], "paused")
+	assert.Contains(t, ev.Data["error"], ev.Data["run_id"], "the agent must use the run ID of the request")
+	assert.Empty(t, files.Deleted())
+}
