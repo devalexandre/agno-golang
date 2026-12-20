@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/devalexandre/agno-golang/agno/utils/terminal"
 	"golang.org/x/term"
 )
@@ -21,6 +24,8 @@ const (
 	MessageDebug    MessageType = "Debug"
 	MessageSystem   MessageType = "System"
 	MessageWarning  MessageType = "Warning"
+	// MessageMember is the answer of a team member, named by AgentName.
+	MessageMember MessageType = "Member"
 )
 
 // ContentUpdateMsg represents an update to a panel
@@ -33,47 +38,54 @@ type ContentUpdateMsg struct {
 	Finalize  bool   // If true, renders the final version of the panel (e.g., include duration)
 }
 
-// Global renderer instance
-var globalRenderer *terminal.PanelRenderer
+// current is the renderer of the panels. It is replaced, not changed, when the
+// markdown mode changes, so a panel being drawn keeps a consistent renderer.
+var current atomic.Pointer[terminal.PanelRenderer]
 
-// init initializes the global renderer
 func init() {
-	width := terminal.GetTerminalWidth()
-	globalRenderer = terminal.NewRenderer(width, false)
+	current.Store(terminal.NewRenderer(terminal.GetTerminalWidth(), false))
 }
+
+func renderer() *terminal.PanelRenderer { return current.Load() }
 
 // GetRenderer returns the global renderer instance
 func GetRenderer() *terminal.PanelRenderer {
-	return globalRenderer
+	return renderer()
 }
 
 // SetMarkdownMode enables or disables markdown rendering
 func SetMarkdownMode(enabled bool) {
-	width := terminal.GetTerminalWidth()
-	globalRenderer = terminal.NewRenderer(width, enabled)
+	current.Store(terminal.NewRenderer(terminal.GetTerminalWidth(), enabled))
+}
+
+// useMarkdown switches the markdown mode when it differs.
+func useMarkdown(markdown bool) {
+	if renderer().Markdown != markdown {
+		SetMarkdownMode(markdown)
+	}
 }
 
 // ThinkingPanel displays a thinking panel and returns nil (for compatibility)
 func ThinkingPanel(content string) interface{} {
-	panel := globalRenderer.RenderThinking(content)
+	panel := renderer().RenderThinking(content)
 	fmt.Println(panel)
 	return nil // Return nil for compatibility with old spinner interface
 }
 
 func ThinkPanel(content string) interface{} {
-	panel := globalRenderer.RenderThink(content, 0)
+	panel := renderer().RenderThink(content, 0)
 	fmt.Println(panel)
 	return nil // Return nil for compatibility with old spinner interface
 }
 
 func ThinkPanelWithDuration(content string, duration float64) interface{} {
-	panel := globalRenderer.RenderThink(content, duration)
+	panel := renderer().RenderThink(content, duration)
 	fmt.Println(panel)
 	return nil
 }
 
 func MessagePanel(content string) interface{} {
-	panel := globalRenderer.RenderMessage(content)
+	panel := renderer().RenderMessage(content)
 	fmt.Println(panel)
 	return nil
 }
@@ -94,203 +106,227 @@ func ResponsePanel(content string, sp interface{}, start time.Time, markdown boo
 	content = final
 
 	// Update renderer if markdown setting changed
-	if markdown != globalRenderer.Markdown {
-		width := terminal.GetTerminalWidth()
-		globalRenderer = terminal.NewRenderer(width, markdown)
-	}
+	useMarkdown(markdown)
 
-	panel := globalRenderer.RenderResponse(content, duration)
+	panel := renderer().RenderResponse(content, duration)
 	fmt.Println(panel)
 }
 
 // ToolCallPanel displays a tool call panel
 func ToolCallPanel(content string) {
-	panel := globalRenderer.RenderToolCallSimple(content)
+	panel := renderer().RenderToolCallSimple(content)
 	fmt.Println(panel)
 }
 
 // ToolCallPanelWithArgs displays a tool call panel with structured arguments
 func ToolCallPanelWithArgs(toolName string, args interface{}) {
-	panel := globalRenderer.RenderToolCall(toolName, args)
+	panel := renderer().RenderToolCall(toolName, args)
 	fmt.Println(panel)
 }
 
 // DebugPanel displays a debug panel
 func DebugPanel(content string) {
-	panel := globalRenderer.RenderDebug(content)
+	panel := renderer().RenderDebug(content)
 	fmt.Println(panel)
 }
 
 // SkillCallPanel displays a skill call panel with structured arguments
 func SkillCallPanel(title, content string) {
-	panel := globalRenderer.RenderCustom("🛠", title, content, terminal.InfoColor)
+	panel := renderer().RenderCustom("🛠", title, content, terminal.InfoColor)
 	fmt.Println(panel)
+}
+
+// MemberPanel shows the answer of a team member.
+func MemberPanel(name, content string) {
+	r := renderer()
+	fmt.Println(r.RenderCustom("🤖", name, r.RenderMarkdown(content), terminal.ThinkingColor))
 }
 
 // ErrorPanel displays an error panel
 func ErrorPanel(err error) {
-	panel := globalRenderer.RenderError(err)
+	panel := renderer().RenderError(err)
 	fmt.Println(panel)
 }
 
 // SuccessPanel displays a success panel
 func SuccessPanel(content string) {
-	panel := globalRenderer.RenderSuccess(content)
+	panel := renderer().RenderSuccess(content)
 	fmt.Println(panel)
 }
 
 // WarningPanel displays a warning panel
 func WarningPanel(content string) {
-	panel := globalRenderer.RenderWarning(content)
+	panel := renderer().RenderWarning(content)
 	fmt.Println(panel)
 }
 
 // InfoPanel displays an info panel
 func InfoPanel(content string) {
-	panel := globalRenderer.RenderInfo(content)
+	panel := renderer().RenderInfo(content)
 	fmt.Println(panel)
 }
 
 // ReasoningPanel displays a reasoning panel
 func ReasoningPanel(content string) {
-	panel := globalRenderer.RenderCustom("💭", "Reasoning...", content, terminal.WarningColor)
+	panel := renderer().RenderCustom("💭", "Reasoning...", content, terminal.WarningColor)
 	fmt.Println(panel)
 }
 
-// StartSimplePanel starts a simple streaming panel
-// Returns a channel to send content updates
-func StartSimplePanel(sp interface{}, start time.Time, markdown bool) chan<- ContentUpdateMsg {
-	contentChan := make(chan ContentUpdateMsg, 10)
+// liveRefresh is how often a live panel is redrawn while text arrives.
+const liveRefresh = 50 * time.Millisecond
 
-	// Update renderer if markdown setting changed
-	if markdown != globalRenderer.Markdown {
-		width := terminal.GetTerminalWidth()
-		globalRenderer = terminal.NewRenderer(width, markdown)
+// livePanels holds the done channel of each live panel, for ClosePanel.
+var livePanels sync.Map
+
+// StartSimplePanel starts a live panel and returns the channel that feeds it.
+// End it with ClosePanel, which waits until the last update is on the screen.
+//
+// While text arrives, the panel shows the last lines that fit on the screen,
+// redrawn at most every 50ms; the whole panel is printed once it ends. Without
+// a terminal, only the finished panels are printed.
+func StartSimplePanel(sp interface{}, start time.Time, markdown bool) chan<- ContentUpdateMsg {
+	useMarkdown(markdown)
+	ch := make(chan ContentUpdateMsg, 64)
+	done := make(chan struct{})
+	livePanels.Store((chan<- ContentUpdateMsg)(ch), done)
+	go func() {
+		defer close(done)
+		runLivePanel(ch, sp, start, markdown)
+	}()
+	return ch
+}
+
+// ClosePanel ends a panel started by StartSimplePanel and waits until all of
+// it was printed.
+func ClosePanel(ch chan<- ContentUpdateMsg) {
+	close(ch)
+	if done, ok := livePanels.LoadAndDelete(ch); ok {
+		<-done.(chan struct{})
+	}
+}
+
+func runLivePanel(ch <-chan ContentUpdateMsg, sp interface{}, start time.Time, markdown bool) {
+	isTTY := term.IsTerminal(int(os.Stdout.Fd()))
+	var acc strings.Builder
+	var active MessageType
+	var lastAgent string
+	drawn := 0 // rows of the live view now on the screen
+	dirty := false
+	ticker := time.NewTicker(liveRefresh)
+	defer ticker.Stop()
+
+	render := func(final bool) string {
+		r := renderer()
+		duration := time.Since(start).Seconds()
+		switch active {
+		case MessageThinking:
+			if final {
+				return r.RenderThink(acc.String(), duration)
+			}
+			return r.RenderThinking(acc.String())
+		default:
+			return r.RenderResponse(acc.String(), duration)
+		}
+	}
+	clearLive := func() {
+		if drawn > 0 {
+			fmt.Printf("\033[%dA\r\033[J", drawn)
+			drawn = 0
+		}
+	}
+	drawLive := func() {
+		dirty = false
+		if !isTTY || active == "" {
+			return
+		}
+		view, rows := fitScreen(render(false))
+		clearLive()
+		fmt.Print(view)
+		drawn = rows
+	}
+	// finish replaces the live view with the whole panel.
+	finish := func() {
+		if active == "" {
+			return
+		}
+		clearLive()
+		fmt.Print(strings.TrimRight(render(true), "\n") + "\n")
+		acc.Reset()
+		active, dirty = "", false
 	}
 
-	go func() {
-		var panelAccumulator strings.Builder
-		var panelHeight int
-		var lastAgentName string
-		var activePanel MessageType
-		isPanelActive := false
-
-		// Check if stdout is a TTY
-		isTTY := term.IsTerminal(int(os.Stdout.Fd()))
-
-		countLines := func(s string) int {
-			if s == "" {
-				return 0
-			}
-			lines := strings.Split(s, "\n")
-			return len(lines)
-		}
-
-		redrawPanel := func(panel string) {
-			newHeight := countLines(panel)
-
-			if !isPanelActive {
-				fmt.Print(panel)
-				panelHeight = newHeight
-				isPanelActive = true
+	for {
+		select {
+		case u, ok := <-ch:
+			if !ok {
+				finish()
 				return
 			}
-
-			// Only redraw if we're in a TTY, otherwise just print new content
-			if !isTTY {
-				// Not a TTY - don't try to redraw, just skip
-				return
-			}
-
-			// Clear the previous panel and redraw
-			// We need to move up to the start of the previous panel
-			if panelHeight > 1 {
-				// Move cursor up to the first line of the previous panel
-				// panelHeight includes the final empty line, so we need panelHeight-1
-				fmt.Printf("\033[%dA", panelHeight-1)
-				// Move cursor to beginning of line
-				fmt.Print("\r")
-				// Clear from cursor to end of screen
-				fmt.Print("\033[J")
-			} else {
-				// Just clear current line
-				fmt.Print("\r\033[K")
-			}
-
-			// Print new panel
-			fmt.Print(panel)
-			panelHeight = newHeight
-		}
-
-		finalizeActivePanel := func() {
-			if isPanelActive {
-				// Move to end of panel if not already there
-				fmt.Println()
-			}
-			panelAccumulator.Reset()
-			panelHeight = 0
-			activePanel = ""
-			isPanelActive = false
-		}
-
-		renderStreamingPanel := func(panelName MessageType, content string, duration float64, finalize bool) string {
-			switch panelName {
-			case MessageThinking:
-				if finalize {
-					return globalRenderer.RenderThink(content, duration)
-				}
-				return globalRenderer.RenderThinking(content)
-			case MessageResponse:
-				return globalRenderer.RenderResponse(content, duration)
-			default:
-				return content
-			}
-		}
-
-		for update := range contentChan {
-			isStreamingPanel := update.PanelName == MessageResponse || update.PanelName == MessageThinking
-
-			if isStreamingPanel {
-				// If switching panel types, finalize the previous streaming panel first.
-				if activePanel != "" && activePanel != update.PanelName {
-					finalizeActivePanel()
-				}
-				activePanel = update.PanelName
-
-				// For workflows, we support "agent" headers above each streaming panel.
-				if update.AgentName != "" && update.AgentName != lastAgentName {
-					if lastAgentName != "" {
-						finalizeActivePanel()
-					}
-					fmt.Printf("\n▼ %s\n", formatAgentHeader(update.AgentName, update.Color))
-					lastAgentName = update.AgentName
-				}
-
-				if update.Replace {
-					panelAccumulator.Reset()
-				}
-				panelAccumulator.WriteString(update.Content)
-
-				duration := time.Since(start).Seconds()
-				panel := renderStreamingPanel(update.PanelName, panelAccumulator.String(), duration, update.Finalize)
-
-				// Only redraw if TTY or if this is the final update
-				if isTTY || update.Finalize {
-					redrawPanel(panel)
-				}
+			if u.PanelName == MessageMember {
+				finish()
+				MemberPanel(u.AgentName, u.Content)
 				continue
 			}
-
-			// Non-streaming panels: finalize any active streaming panel and print normally.
-			if isPanelActive {
-				finalizeActivePanel()
+			if u.PanelName != MessageResponse && u.PanelName != MessageThinking {
+				finish()
+				printPanel(u.PanelName, u.Content, sp, start, markdown)
+				continue
 			}
-			printPanel(update.PanelName, update.Content, sp, start, markdown)
+			if active != "" && active != u.PanelName {
+				finish()
+			}
+			if u.AgentName != "" && u.AgentName != lastAgent {
+				finish()
+				fmt.Printf("\n▼ %s\n", formatAgentHeader(u.AgentName, u.Color))
+				lastAgent = u.AgentName
+			}
+			active = u.PanelName
+			if u.Replace {
+				acc.Reset()
+			}
+			acc.WriteString(u.Content)
+			if u.Finalize {
+				finish()
+				continue
+			}
+			dirty = true
+		case <-ticker.C:
+			if dirty {
+				drawLive()
+			}
 		}
-		finalizeActivePanel()
-	}()
+	}
+}
 
-	return contentChan
+// fitScreen keeps the last lines of a panel that fit on the screen, counting
+// the rows that long lines wrap to. The cursor cannot move above the top of the
+// screen, so a taller view could not be cleared on the next redraw.
+func fitScreen(panel string) (string, int) {
+	width, height := terminal.GetTerminalSize()
+	lines := strings.Split(strings.TrimRight(panel, "\n"), "\n")
+	rowsOf := func(line string) int {
+		w := lipgloss.Width(line)
+		if width <= 0 || w <= width {
+			return 1
+		}
+		return (w + width - 1) / width
+	}
+	limit := max(height-1, 3)
+	total, first := 0, len(lines)
+	for first > 0 && total+rowsOf(lines[first-1]) <= limit {
+		total += rowsOf(lines[first-1])
+		first--
+	}
+	if first == 0 {
+		return strings.Join(lines, "\n") + "\n", total
+	}
+	// Room for the line that says the top is hidden.
+	for total+1 > limit && first < len(lines) {
+		total -= rowsOf(lines[first])
+		first++
+	}
+	marker := lipgloss.NewStyle().Faint(true).Render(fmt.Sprintf("  ⋮ %d lines above, shown when the answer ends", first))
+	return marker + "\n" + strings.Join(lines[first:], "\n") + "\n", total + 1
 }
 
 // formatAgentHeader formats the agent name with color for professional display
@@ -342,7 +378,7 @@ func printPanel(panelName MessageType, content string, sp interface{}, start tim
 		ThinkingPanel(content)
 	default:
 		// Default to info panel
-		fmt.Println(globalRenderer.RenderCustom("ℹ", string(panelName), content, terminal.InfoColor))
+		fmt.Println(renderer().RenderCustom("ℹ", string(panelName), content, terminal.InfoColor))
 	}
 }
 

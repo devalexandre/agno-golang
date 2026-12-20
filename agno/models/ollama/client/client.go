@@ -409,14 +409,36 @@ func (c *Client) StreamChatCompletion(ctx context.Context, messages []models.Mes
 		}
 	}
 
+	// The reasoning of thinking models arrives apart from the answer: it is
+	// streamed inside <think> tags, as models that write it inline do, so the
+	// reader can show it apart. Without it, a model that spends its tokens on
+	// reasoning streams nothing at all.
+	thinking := false
+	send := func(text string) error { return callOptions.StreamingFunc(ctx, []byte(text)) }
 	err = c.api.Chat(ctx, req, func(resp api.ChatResponse) error {
-		if resp.Message.Content != "" {
-			if err := callOptions.StreamingFunc(ctx, []byte(resp.Message.Content)); err != nil {
+		if t := resp.Message.Thinking; t != "" {
+			if !thinking {
+				thinking = true
+				t = "<think>" + t
+			}
+			if err := send(t); err != nil {
+				return err
+			}
+		}
+		if text := resp.Message.Content; text != "" {
+			if thinking {
+				thinking = false
+				text = "</think>" + text
+			}
+			if err := send(text); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+	if err == nil && thinking {
+		err = send("</think>")
+	}
 
 	return err
 

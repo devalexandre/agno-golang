@@ -1717,8 +1717,8 @@ func (w *Workflow) printStreamingResponse(input interface{}, markdown bool, stre
 	// Run workflow with streaming
 	_, err := w.RunWithStream(ctx, input, stream)
 
-	// Close the content channel to stop streaming
-	close(contentChan)
+	// Wait until the panel is on the screen.
+	utils.ClosePanel(contentChan)
 
 	// Clear the event handler after use to prevent memory leaks
 	w.mu.Lock()

@@ -16,6 +16,9 @@ type RunOptions struct {
 	RunID string
 	// Context stops the run when it is done.
 	Context context.Context
+
+	sink    func([]byte) error
+	observe func(TeamMember, models.RunResponse)
 }
 
 // WithRunID sets the run ID, so the caller can stop the run with Team.CancelRun.

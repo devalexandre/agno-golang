@@ -57,6 +57,7 @@ func (t *Team) runMembersFrom(ctx context.Context, prompt string, start int, mem
 				memberResp: memberResp,
 			}
 		}
+		observeMember(ctx, member, memberResp)
 		memberResponses = t.appendMemberResponse(memberResponses, member, memberResp)
 	}
 	return memberResponses, nil

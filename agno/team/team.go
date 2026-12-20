@@ -279,7 +279,7 @@ func (t *Team) RunWithOptions(prompt string, opts ...RunOption) (models.RunRespo
 	}
 	ctx, done := t.trackRun(runID, o.Context)
 	defer done()
-	response, err := t.run(ctx, prompt)
+	response, err := t.streamedRun(ctx, o, prompt)
 	if response.RunID == "" {
 		response.RunID = runID
 	}
@@ -367,7 +367,7 @@ func (t *Team) runRouteMode(ctx context.Context, prompt string) (models.RunRespo
 		fmt.Printf("Team %s routed the request to %s\n", t.name, t.members[index].GetName())
 	}
 
-	memberResponse, err := t.runMember(ctx, t.members[index], prompt)
+	memberResponse, err := t.runAnswerMember(ctx, t.members[index], prompt)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
@@ -425,7 +425,7 @@ func (t *Team) finishCoordinate(ctx context.Context, prompt string, memberRespon
 		},
 	}
 
-	finalResp, err := t.model.Invoke(ctx, synthesisMessages)
+	finalResp, err := t.invokeAnswer(ctx, synthesisMessages)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
@@ -475,6 +475,9 @@ func (t *Team) finishCollaborate(ctx context.Context, prompt string, memberRespo
 		// Resolve conflicts before synthesis
 		resolvedContent, err := t.resolveConflicts(ctx, prompt, memberResponses, conflictAnalysis)
 		if err != nil {
+			if sink := sinkOf(ctx); sink != nil && sink.sent {
+				return models.RunResponse{}, fmt.Errorf("%w: %w", errStreamedPartly, err)
+			}
 			if t.debug {
 				fmt.Printf("Conflict resolution failed, proceeding with standard synthesis: %v\n", err)
 			}
@@ -515,34 +518,13 @@ func (t *Team) RunStream(prompt string, fn func([]byte) error) error {
 	return t.RunStreamWithOptions(prompt, fn)
 }
 
-// RunStreamWithOptions is RunStream with the options of RunWithOptions.
+// RunStreamWithOptions is RunStream with the options of RunWithOptions. The
+// answer reaches fn while it is written: the chosen member's answer in route
+// mode, the leader's final answer in the other modes. With output guardrails it
+// arrives once they approve it.
 func (t *Team) RunStreamWithOptions(prompt string, fn func([]byte) error, opts ...RunOption) error {
-	// For now, convert to regular Run and stream the final result
-	response, err := t.RunWithOptions(prompt, opts...)
-	if err != nil {
-		return err
-	}
-
-	// Stream the response content in chunks
-	content := response.TextContent
-	chunkSize := 50 // characters per chunk
-
-	for i := 0; i < len(content); i += chunkSize {
-		end := i + chunkSize
-		if end > len(content) {
-			end = len(content)
-		}
-
-		chunk := content[i:end]
-		if err := fn([]byte(chunk)); err != nil {
-			return err
-		}
-
-		// Small delay to simulate streaming
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	return nil
+	_, err := t.RunWithOptions(prompt, append(opts, withSink(fn))...)
+	return err
 }
 
 // Helper methods for building prompts
@@ -668,6 +650,7 @@ func (t *Team) runCollaborateModeAsync(ctx context.Context, prompt string) (mode
 				results <- memberResult{err: err, name: m.GetName()}
 				return
 			}
+			observeMember(ctx, m, resp)
 
 			if t.showMembersResponses {
 				results <- memberResult{
@@ -710,7 +693,7 @@ func (t *Team) runCollaborateModeAsync(ctx context.Context, prompt string) (mode
 		},
 	}
 
-	finalResp, err := t.model.Invoke(ctx, synthesisMessages)
+	finalResp, err := t.invokeAnswer(ctx, synthesisMessages)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
@@ -862,7 +845,7 @@ Provide a clear, unified response that addresses the original request while reso
 		},
 	}
 
-	resp, err := t.model.Invoke(ctx, messages)
+	resp, err := t.invokeAnswer(ctx, messages)
 	if err != nil {
 		return "", fmt.Errorf("conflict resolution failed: %w", err)
 	}
@@ -883,7 +866,7 @@ func (t *Team) synthesizeResponses(ctx context.Context, prompt string, responses
 		},
 	}
 
-	finalResp, err := t.model.Invoke(ctx, synthesisMessages)
+	finalResp, err := t.invokeAnswer(ctx, synthesisMessages)
 	if err != nil {
 		return "", err
 	}
