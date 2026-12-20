@@ -137,6 +137,22 @@ func (aw *AgentWrapper) RunStream(prompt string, fn func([]byte) error) error {
 	return aw.agent.RunStream(prompt, fn)
 }
 
+// RedactInput implements the redaction of Team.RedactInput for an agent.
+func (aw *AgentWrapper) RedactInput(text string) string {
+	return aw.agent.RedactInput(text)
+}
+
+// RedactInput removes from text what the input guardrails of any member would
+// hide. It is meant for storing the input of a run; see Agent.RedactInput.
+func (t *Team) RedactInput(text string) string {
+	for _, m := range t.members {
+		if r, ok := m.(interface{ RedactInput(string) string }); ok {
+			text = r.RedactInput(text)
+		}
+	}
+	return text
+}
+
 // NewTeam creates a new Team instance
 func NewTeam(config TeamConfig) *Team {
 	var members []TeamMember

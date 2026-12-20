@@ -232,6 +232,18 @@ func (a *Agent) ChecksInput() bool {
 	return len(a.preHooks)+len(a.preRunHooks)+len(a.inputGuardrails) > 0
 }
 
+// RedactInput removes from text what the input guardrails of the agent, including
+// those in PreRunHooks, would hide. It only uses guardrails implementing
+// guardrails.Redactor, and runs no check.
+func (a *Agent) RedactInput(text string) string {
+	for _, h := range a.preRunHooks {
+		if gh, ok := h.(*guardrailHook); ok {
+			text = guardrails.RedactText([]Guardrail{gh.g}, text)
+		}
+	}
+	return guardrails.RedactText(a.inputGuardrails, text)
+}
+
 // checkOutput runs the output guardrails, the post-hooks and the post-run hooks
 // on the final response, which they may change. It runs before the exchange is
 // stored, so a rejected answer never reaches the history, and a rewritten one is

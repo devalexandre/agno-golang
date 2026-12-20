@@ -256,6 +256,17 @@ func (p *PIIDetectionGuardrail) Sanitize(text string) (string, []PIIType) {
 	return sanitized, detected
 }
 
+// Redact returns the text without the PII it contains: masked in mask mode, and
+// replaced with type labels in redact and block mode.
+func (p *PIIDetectionGuardrail) Redact(text string) string {
+	r := *p
+	if r.mode == PIIModeBlock {
+		r.mode = PIIModeRedact
+	}
+	text, _ = r.Sanitize(text)
+	return text
+}
+
 // Check validates arbitrary data. In redact/mask mode a plain string cannot be
 // rewritten in place, so the check passes; use CheckInput/CheckOutput or
 // Sanitize to obtain the sanitized content.
