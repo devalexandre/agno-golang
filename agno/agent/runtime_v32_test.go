@@ -414,3 +414,41 @@ func TestParseFollowups(t *testing.T) {
 		t.Fatalf("got %v %v", got, err)
 	}
 }
+
+func TestRunStopsWithItsContext(t *testing.T) {
+	started := make(chan struct{})
+	m := &fakeModel{handler: func(ctx context.Context, _ []models.Message) (*models.MessageResponse, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	a := newTestAgent(t, AgentConfig{Model: m})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+	done := make(chan struct{})
+	var resp models.RunResponse
+	var err error
+	go func() {
+		resp, err = a.Run("hi", WithContext(ctx))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not stop with its context")
+	}
+	if !errors.Is(err, context.Canceled) || resp.Status != models.RunStatusCancelled {
+		t.Fatalf("want CANCELLED, got %v %q", err, resp.Status)
+	}
+	// Already done: the model is never called.
+	m.handler = func(context.Context, []models.Message) (*models.MessageResponse, error) {
+		t.Error("the model was called")
+		return nil, errors.New("called")
+	}
+	if resp, _ = a.Run("hi", WithContext(ctx)); resp.Status != models.RunStatusCancelled || resp.CancellationStage != models.CancellationStagePending {
+		t.Fatalf("want CANCELLED/PENDING, got %q/%q", resp.Status, resp.CancellationStage)
+	}
+}

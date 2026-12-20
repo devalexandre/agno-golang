@@ -223,7 +223,11 @@ func (c *TeamComponent) Run(ctx context.Context, req RunRequest) (*RunResult, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	resp, err := c.team.Run(req.Input)
+	opts := []team.RunOption{team.WithContext(ctx)}
+	if req.RunID != "" {
+		opts = append(opts, team.WithRunID(req.RunID))
+	}
+	resp, err := c.team.RunWithOptions(req.Input, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +236,11 @@ func (c *TeamComponent) Run(ctx context.Context, req RunRequest) (*RunResult, er
 	res.Kind = KindTeam
 	fillIDs(res, req)
 	return res, nil
+}
+
+// CancelRun stops a running team run, with its members.
+func (c *TeamComponent) CancelRun(_ context.Context, runID string) (bool, error) {
+	return c.team.CancelRun(runID), nil
 }
 
 // ContinueRun resumes a paused team run with Team.ContinueRun.

@@ -1,6 +1,7 @@
 package team
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -19,12 +20,12 @@ var ErrNoMemberSelected = errors.New("the team leader did not select a member")
 // routeRequest asks the leader which member should handle the prompt and returns
 // its index and the model that decided. A leader that names no member is asked a
 // second time; a team with a single member always uses it.
-func (t *Team) routeRequest(prompt string) (int, string, error) {
+func (t *Team) routeRequest(ctx context.Context, prompt string) (int, string, error) {
 	messages := []models.Message{
 		{Role: models.TypeSystemRole, Content: t.buildRoutingPrompt(prompt)},
 		{Role: models.TypeUserRole, Content: prompt},
 	}
-	resp, err := t.model.Invoke(t.ctx, messages)
+	resp, err := t.model.Invoke(ctx, messages)
 	if err != nil {
 		return 0, "", err
 	}
@@ -40,7 +41,7 @@ func (t *Team) routeRequest(prompt string) (int, string, error) {
 		models.Message{Role: models.TypeUserRole, Content: "That is not a team member. Do not handle the request yourself. " +
 			"Reply only with the name of the member that should handle it, exactly as listed."},
 	)
-	if resp, err = t.model.Invoke(t.ctx, messages); err != nil {
+	if resp, err = t.model.Invoke(ctx, messages); err != nil {
 		return 0, "", err
 	}
 	if i, ok := t.selectedMember(resp.Content); ok {
