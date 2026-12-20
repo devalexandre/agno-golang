@@ -1993,6 +1993,11 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 	return runResponse, nil
 }
 
+// PrintResponse asks the agent and shows the prompt and the answer in the terminal.
+//
+// Hooks and guardrails run as in Run: the panels show the prompt and the answer
+// as they left them, or the error that rejected them. With output guardrails the
+// answer is shown at once, after they approve it, even when stream is true.
 func (a *Agent) PrintResponse(prompt string, stream bool, markdown bool) {
 	run, release := a.fork(nil)
 	defer release()
@@ -2000,12 +2005,32 @@ func (a *Agent) PrintResponse(prompt string, stream bool, markdown bool) {
 	run.stream = stream
 	run.markdown = markdown
 	utils.SetMarkdownMode(markdown)
+	prompt, err := run.checkInput(prompt, nil)
+	if err != nil {
+		utils.ErrorPanel(err)
+		return
+	}
 	utils.PromptPanel(prompt)
-	if stream {
+	if stream && !run.holdsOutput() {
 		run.print_stream_response(prompt, markdown)
 	} else {
 		run.print_response(prompt, markdown)
 	}
+}
+
+// checkPrinted applies the output checks to an answer of PrintResponse.
+func (a *Agent) checkPrinted(text string) (string, error) {
+	resp := models.RunResponse{
+		TextContent: text,
+		ContentType: "text",
+		Event:       "RunResponse",
+		Messages:    []models.Message{{Role: models.TypeAssistantRole, Content: text}},
+		SessionID:   a.sessionID,
+		Model:       a.model.GetID(),
+		CreatedAt:   time.Now().Unix(),
+	}
+	err := a.checkOutput(&resp)
+	return resp.TextContent, err
 }
 
 func (a *Agent) print_response(prompt string, markdown bool) {
@@ -2037,7 +2062,6 @@ func (a *Agent) print_response(prompt string, markdown bool) {
 
 	if a.debug {
 		fmt.Printf("DEBUG: Model response received - Content length: %d\n", len(resp.Content))
-		fmt.Printf("DEBUG: Response content preview: %.100s...\n", resp.Content)
 		fmt.Printf("DEBUG: Response type: %T\n", resp)
 		fmt.Printf("DEBUG: Response role: %s\n", resp.Role)
 		fmt.Printf("DEBUG: Response model: %s\n", resp.Model)
@@ -2080,11 +2104,16 @@ func (a *Agent) print_response(prompt string, markdown bool) {
 		}
 	}
 
-	utils.ResponsePanel(resp.Content, nil, start, markdown)
+	content, err := a.checkPrinted(resp.Content)
+	if err != nil {
+		utils.ErrorPanel(err)
+		return
+	}
+	utils.ResponsePanel(content, nil, start, markdown)
 
 	if a.debug {
 		fmt.Println("DEBUG: ResponsePanel called")
-		fmt.Printf("DEBUG: Final response content:\n%s\n", resp.Content)
+		fmt.Printf("DEBUG: Final response content:\n%s\n", content)
 	}
 }
 
@@ -2237,6 +2266,19 @@ func (a *Agent) print_stream_response(prompt string, markdown bool) {
 		return
 	}
 
+	// What was kept back as a possible partial tag is plain text after all. A
+	// <think> block that was never closed ends here, before the response panel.
+	if inThink {
+		contentChan <- utils.ContentUpdateMsg{
+			PanelName: utils.MessageThinking,
+			Content:   parseBuffer,
+			Replace:   false,
+			Finalize:  true,
+		}
+	} else {
+		streamBuffer += parseBuffer
+	}
+
 	// Flush any remaining content in buffer
 	if streamBuffer != "" {
 		contentChan <- utils.ContentUpdateMsg{
@@ -2254,16 +2296,6 @@ func (a *Agent) print_stream_response(prompt string, markdown bool) {
 		Finalize:  true,
 	}
 
-	// If the model started a <think> block but never closed it, finalize the thinking panel.
-	if seenThink && inThink {
-		contentChan <- utils.ContentUpdateMsg{
-			PanelName: utils.MessageThinking,
-			Content:   "",
-			Replace:   false,
-			Finalize:  true,
-		}
-	}
-
 	// Close channel to stop the streaming goroutine
 	close(contentChan)
 	// We wait a bit to ensure streaming output is finished
@@ -2277,6 +2309,10 @@ func (a *Agent) print_stream_response(prompt string, markdown bool) {
 
 	// If we want to guarantee the final panel is printed by the goroutine,
 	// we just need to ensure all content was sent.
+
+	if _, err := a.checkPrinted(fullResponse); err != nil {
+		utils.ErrorPanel(err)
+	}
 }
 
 // filterToolCallsFromHistory filters the tool calls from message history based on maxToolCallsFromHistory
