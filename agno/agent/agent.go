@@ -16,6 +16,7 @@ import (
 	"github.com/devalexandre/agno-golang/agno/compaction"
 	"github.com/devalexandre/agno-golang/agno/compression"
 	"github.com/devalexandre/agno-golang/agno/fs"
+	"github.com/devalexandre/agno-golang/agno/guardrails"
 	"github.com/devalexandre/agno-golang/agno/knowledge"
 	"github.com/devalexandre/agno-golang/agno/memory"
 	"github.com/devalexandre/agno-golang/agno/models"
@@ -1846,7 +1847,7 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 			if idx != -1 {
 				modelResponse = modelResponse[:idx] + finalResult + modelResponse[idx+len(firstToolResultStr):]
 				if a.debug {
-					utils.InfoPanel(fmt.Sprintf("ChainTool: Substituting '%s' → '%s' in model response", firstToolResultStr, finalResult))
+					utils.InfoPanel(fmt.Sprintf("ChainTool: Substituting '%s' → '%s' in model response", a.RedactOutput(firstToolResultStr), a.RedactOutput(finalResult)))
 				}
 			}
 		}
@@ -1986,7 +1987,7 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 	if a.addHistoryToMessages {
 		a.appendHistory(
 			models.Message{Role: models.TypeUserRole, Content: prompt},
-			models.Message{Role: models.TypeAssistantRole, Content: runResponse.TextContent, ToolCalls: resp.ToolCalls},
+			models.Message{Role: models.TypeAssistantRole, Content: runResponse.TextContent, ToolCalls: models.RedactToolCalls(resp.ToolCalls, a.RedactOutput)},
 		)
 	}
 
@@ -2795,9 +2796,16 @@ func (a *Agent) saveRun(userMessage, agentResponse string, messages []models.Mes
 	// Convert messages to map format for storage
 	messagesMaps := make([]map[string]interface{}, len(messages))
 	for i, msg := range messages {
+		content := msg.Content
+		switch msg.Role {
+		case models.TypeToolRole:
+			content = guardrails.RedactJSON(a.RedactOutput, content)
+		case models.TypeAssistantRole:
+			content = a.RedactOutput(content)
+		}
 		messagesMaps[i] = map[string]interface{}{
 			"role":    msg.Role,
-			"content": msg.Content,
+			"content": content,
 		}
 	}
 
@@ -3115,7 +3123,7 @@ func (a *Agent) processToolCallsFromResponse(resp *models.MessageResponse) (stri
 
 		// Pretty-print JSON result if possible
 		resultStr := formatToolResult(result)
-		utils.InfoPanel(fmt.Sprintf("Tool %s completed, result:\n%s", toolCall.Function.Name, resultStr))
+		utils.InfoPanel(fmt.Sprintf("Tool %s completed, result:\n%s", toolCall.Function.Name, a.RedactOutput(resultStr)))
 
 		// Add tool message to history
 		toolMessages = append(toolMessages, models.Message{
@@ -3129,7 +3137,7 @@ func (a *Agent) processToolCallsFromResponse(resp *models.MessageResponse) (stri
 
 		// In ChainTool mode, check if this was the final result from the chain
 		if a.enableChainTool && len(a.tools) > 1 {
-			utils.InfoPanel(fmt.Sprintf("ChainTool: Tool execution completed with result: %v", result))
+			utils.InfoPanel(fmt.Sprintf("ChainTool: Tool execution completed with result: %v", a.RedactOutput(fmt.Sprint(result))))
 			chainToolWasExecuted = true
 		}
 

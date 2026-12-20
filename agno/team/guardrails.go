@@ -32,11 +32,8 @@ func (t *Team) checkOutput(resp models.RunResponse) (models.RunResponse, error) 
 	if err != nil {
 		return models.RunResponse{}, fmt.Errorf("output validation failed: %w", err)
 	}
-	if out.Content == resp.TextContent {
-		return resp, nil
-	}
 	// In route mode the messages belong to the response of the member.
-	resp.Messages = append([]models.Message(nil), resp.Messages...)
+	resp.RedactDetails(func(text string) string { return guardrails.RedactText(t.outputGuardrails, text) })
 	for i := range resp.Messages {
 		if resp.Messages[i].Content == resp.TextContent {
 			resp.Messages[i].Content = out.Content

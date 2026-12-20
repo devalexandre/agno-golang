@@ -236,12 +236,24 @@ func (a *Agent) ChecksInput() bool {
 // those in PreRunHooks, would hide. It only uses guardrails implementing
 // guardrails.Redactor, and runs no check.
 func (a *Agent) RedactInput(text string) string {
-	for _, h := range a.preRunHooks {
+	return guardrails.RedactText(a.inputGuardrails, redactHooks(a.preRunHooks, text))
+}
+
+// RedactOutput is the counterpart of RedactInput for the output guardrails and
+// PostRunHooks. It is applied to the thinking of the model and to the arguments
+// and results of tools in what a run returns and stores. The tools themselves,
+// and the model while the run lasts, get the original values.
+func (a *Agent) RedactOutput(text string) string {
+	return redactHooks(a.postRunHooks, guardrails.RedactText(a.outputGuardrails, text))
+}
+
+func redactHooks(hooks []Hook, text string) string {
+	for _, h := range hooks {
 		if gh, ok := h.(*guardrailHook); ok {
 			text = guardrails.RedactText([]Guardrail{gh.g}, text)
 		}
 	}
-	return guardrails.RedactText(a.inputGuardrails, text)
+	return text
 }
 
 // checkOutput runs the output guardrails, the post-hooks and the post-run hooks
@@ -277,6 +289,7 @@ func (a *Agent) checkOutput(resp *models.RunResponse) error {
 			resp.Messages[i].Content = resp.TextContent
 		}
 	}
+	resp.RedactDetails(a.RedactOutput)
 	return nil
 }
 
