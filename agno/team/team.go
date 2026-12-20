@@ -12,6 +12,7 @@ import (
 	"github.com/devalexandre/agno-golang/agno/models"
 	"github.com/devalexandre/agno-golang/agno/storage"
 	"github.com/devalexandre/agno-golang/agno/tools/toolkit"
+	"github.com/google/uuid"
 )
 
 // TeamMode defines how team members collaborate
@@ -127,6 +128,9 @@ type Team struct {
 
 	// Human-in-the-loop: team runs paused by a member
 	hitl teamHITL
+
+	// Runs in progress, for CancelRun
+	runs teamRuns
 }
 
 // AgentWrapper wraps an agent to implement the TeamMember interface
@@ -149,6 +153,11 @@ func (aw *AgentWrapper) GetDescription() string {
 
 func (aw *AgentWrapper) Run(prompt string) (models.RunResponse, error) {
 	return aw.agent.Run(prompt)
+}
+
+// RunContext runs the agent so that it stops when ctx is done.
+func (aw *AgentWrapper) RunContext(ctx context.Context, prompt string) (models.RunResponse, error) {
+	return aw.agent.Run(prompt, agent.WithContext(ctx))
 }
 
 func (aw *AgentWrapper) RunStream(prompt string, fn func([]byte) error) error {
@@ -249,24 +258,62 @@ func (t *Team) GetRole() string {
 	return t.role
 }
 
-// Run executes a task using the team
+// Run executes a task using the team. See RunWithOptions to cancel the run.
 func (t *Team) Run(prompt string) (models.RunResponse, error) {
+	return t.RunWithOptions(prompt)
+}
+
+// RunWithOptions executes a task using the team. WithRunID names the run, so
+// that Team.CancelRun can stop it; WithContext stops it with a context. A
+// cancelled run stops its members and returns the CANCELLED status.
+func (t *Team) RunWithOptions(prompt string, opts ...RunOption) (models.RunResponse, error) {
+	o := RunOptions{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	runID := o.RunID
+	if runID == "" {
+		runID = uuid.New().String()
+	}
+	ctx, done := t.trackRun(runID, o.Context)
+	defer done()
+	response, err := t.run(ctx, prompt)
+	if response.RunID == "" {
+		response.RunID = runID
+	}
+	return response, err
+}
+
+func (t *Team) run(ctx context.Context, prompt string) (models.RunResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return models.RunResponse{Status: models.RunStatusCancelled, CancellationStage: models.CancellationStagePending}, err
+	}
 	var response models.RunResponse
 
-	prompt, err := t.checkInput(prompt)
+	prompt, err := t.checkInput(ctx, prompt)
 	if err != nil {
 		return models.RunResponse{Status: models.RunStatusError}, err
 	}
 
 	switch t.mode {
 	case RouteMode:
-		response, err = t.runRouteMode(prompt)
+		response, err = t.runRouteMode(ctx, prompt)
 	case CoordinateMode:
-		response, err = t.runCoordinateMode(prompt)
+		response, err = t.runCoordinateMode(ctx, prompt)
 	case CollaborateMode:
-		response, err = t.runCollaborateMode(prompt)
+		response, err = t.runCollaborateMode(ctx, prompt)
 	default:
-		response, err = t.runCoordinateMode(prompt) // Default to coordinate
+		response, err = t.runCoordinateMode(ctx, prompt) // Default to coordinate
+	}
+
+	// Members swallow their errors, so a cancelled run may end without one.
+	if ctx.Err() != nil {
+		if err == nil {
+			err = context.Cause(ctx)
+		}
+		return models.RunResponse{Status: models.RunStatusCancelled, CancellationStage: models.CancellationStageExecuting}, err
 	}
 
 	// A member paused for human-in-the-loop: the team run is paused too.
@@ -275,7 +322,7 @@ func (t *Team) Run(prompt string) (models.RunResponse, error) {
 	}
 
 	if err == nil {
-		response, err = t.checkOutput(response)
+		response, err = t.checkOutput(ctx, response)
 	}
 
 	// Save to memory and/or storage if successful
@@ -285,17 +332,13 @@ func (t *Team) Run(prompt string) (models.RunResponse, error) {
 
 	if err != nil {
 		response.Status = models.RunStatusError
-		if t.ctx != nil && t.ctx.Err() != nil {
-			response.Status = models.RunStatusCancelled
-			response.CancellationStage = models.CancellationStageExecuting
-		}
 		return response, err
 	}
 	response.Status = models.RunStatusCompleted
 
 	// Generate follow-up suggestions; a failure never affects the answer.
 	if t.followups != nil && response.TextContent != "" {
-		if suggestions, ferr := agent.GenerateFollowups(t.ctx, t.model, t.followups, prompt, response.TextContent); ferr == nil {
+		if suggestions, ferr := agent.GenerateFollowups(ctx, t.model, t.followups, prompt, response.TextContent); ferr == nil {
 			response.Followups = suggestions
 		} else if t.debug {
 			fmt.Printf("Warning: error generating followups: %v\n", ferr)
@@ -306,7 +349,7 @@ func (t *Team) Run(prompt string) (models.RunResponse, error) {
 }
 
 // runRouteMode routes the request to the most appropriate team member
-func (t *Team) runRouteMode(prompt string) (models.RunResponse, error) {
+func (t *Team) runRouteMode(ctx context.Context, prompt string) (models.RunResponse, error) {
 	if len(t.members) == 0 {
 		return models.RunResponse{
 			TextContent: "No team members available",
@@ -316,7 +359,7 @@ func (t *Team) runRouteMode(prompt string) (models.RunResponse, error) {
 		}, nil
 	}
 
-	index, model, err := t.routeRequest(prompt)
+	index, model, err := t.routeRequest(ctx, prompt)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
@@ -324,18 +367,18 @@ func (t *Team) runRouteMode(prompt string) (models.RunResponse, error) {
 		fmt.Printf("Team %s routed the request to %s\n", t.name, t.members[index].GetName())
 	}
 
-	memberResponse, err := t.members[index].Run(prompt)
+	memberResponse, err := t.runMember(ctx, t.members[index], prompt)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
 	if memberResponse.Status == models.RunStatusPaused {
-		return t.pauseForMember(&teamPausedRun{Prompt: prompt, Mode: RouteMode, MemberIndex: index, Model: model}, memberResponse), nil
+		return t.pauseForMember(ctx, &teamPausedRun{Prompt: prompt, Mode: RouteMode, MemberIndex: index, Model: model}, memberResponse), nil
 	}
 	return routeResponse(memberResponse, model), nil
 }
 
 // runCoordinateMode delegates tasks to members and synthesizes their outputs
-func (t *Team) runCoordinateMode(prompt string) (models.RunResponse, error) {
+func (t *Team) runCoordinateMode(ctx context.Context, prompt string) (models.RunResponse, error) {
 	// Step 1: Plan the delegation
 	planPrompt := t.buildCoordinationPrompt(prompt)
 
@@ -351,23 +394,23 @@ func (t *Team) runCoordinateMode(prompt string) (models.RunResponse, error) {
 	}
 
 	// Get coordination plan from team leader
-	_, err := t.model.Invoke(t.ctx, messages)
+	_, err := t.model.Invoke(ctx, messages)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
 
 	// Step 2: Execute members (simplified - execute all for now)
-	memberResponses, pause := t.runMembersFrom(prompt, 0, nil)
+	memberResponses, pause := t.runMembersFrom(ctx, prompt, 0, nil)
 	if pause != nil {
 		pause.state.Mode = CoordinateMode
-		return t.pauseForMember(pause.state, pause.memberResp), nil
+		return t.pauseForMember(ctx, pause.state, pause.memberResp), nil
 	}
 
-	return t.finishCoordinate(prompt, memberResponses)
+	return t.finishCoordinate(ctx, prompt, memberResponses)
 }
 
 // finishCoordinate synthesizes the member responses (coordinate mode).
-func (t *Team) finishCoordinate(prompt string, memberResponses []string) (models.RunResponse, error) {
+func (t *Team) finishCoordinate(ctx context.Context, prompt string, memberResponses []string) (models.RunResponse, error) {
 	// Step 3: Synthesize responses
 	synthesisPrompt := t.buildSynthesisPrompt(prompt, memberResponses)
 
@@ -382,7 +425,7 @@ func (t *Team) finishCoordinate(prompt string, memberResponses []string) (models
 		},
 	}
 
-	finalResp, err := t.model.Invoke(t.ctx, synthesisMessages)
+	finalResp, err := t.model.Invoke(ctx, synthesisMessages)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
@@ -403,40 +446,40 @@ func (t *Team) finishCoordinate(prompt string, memberResponses []string) (models
 }
 
 // runCollaborateMode gives all members the same task and synthesizes their outputs
-func (t *Team) runCollaborateMode(prompt string) (models.RunResponse, error) {
+func (t *Team) runCollaborateMode(ctx context.Context, prompt string) (models.RunResponse, error) {
 	// Step 1: Execute all members with the same task
 	memberResponses := []string{}
 
 	// Execute members concurrently if async is enabled
 	if t.async {
-		return t.runCollaborateModeAsync(prompt)
+		return t.runCollaborateModeAsync(ctx, prompt)
 	}
 
 	// Sequential execution
-	memberResponses, pause := t.runMembersFrom(prompt, 0, memberResponses)
+	memberResponses, pause := t.runMembersFrom(ctx, prompt, 0, memberResponses)
 	if pause != nil {
 		pause.state.Mode = CollaborateMode
-		return t.pauseForMember(pause.state, pause.memberResp), nil
+		return t.pauseForMember(ctx, pause.state, pause.memberResp), nil
 	}
 
-	return t.finishCollaborate(prompt, memberResponses)
+	return t.finishCollaborate(ctx, prompt, memberResponses)
 }
 
 // finishCollaborate resolves conflicts and synthesizes (collaborate mode).
-func (t *Team) finishCollaborate(prompt string, memberResponses []string) (models.RunResponse, error) {
+func (t *Team) finishCollaborate(ctx context.Context, prompt string, memberResponses []string) (models.RunResponse, error) {
 	// Step 2: Detect and resolve conflicts if needed
-	hasConflicts, conflictAnalysis := t.detectConflicts(memberResponses)
+	hasConflicts, conflictAnalysis := t.detectConflicts(ctx, memberResponses)
 
 	var finalContent string
 	if hasConflicts {
 		// Resolve conflicts before synthesis
-		resolvedContent, err := t.resolveConflicts(prompt, memberResponses, conflictAnalysis)
+		resolvedContent, err := t.resolveConflicts(ctx, prompt, memberResponses, conflictAnalysis)
 		if err != nil {
 			if t.debug {
 				fmt.Printf("Conflict resolution failed, proceeding with standard synthesis: %v\n", err)
 			}
 			// Fall back to standard synthesis
-			finalContent, err = t.synthesizeResponses(prompt, memberResponses, t.buildCollaborationSynthesisPrompt(prompt))
+			finalContent, err = t.synthesizeResponses(ctx, prompt, memberResponses, t.buildCollaborationSynthesisPrompt(prompt))
 			if err != nil {
 				return models.RunResponse{}, err
 			}
@@ -446,7 +489,7 @@ func (t *Team) finishCollaborate(prompt string, memberResponses []string) (model
 	} else {
 		// No conflicts, proceed with standard synthesis
 		var err error
-		finalContent, err = t.synthesizeResponses(prompt, memberResponses, t.buildCollaborationSynthesisPrompt(prompt))
+		finalContent, err = t.synthesizeResponses(ctx, prompt, memberResponses, t.buildCollaborationSynthesisPrompt(prompt))
 		if err != nil {
 			return models.RunResponse{}, err
 		}
@@ -469,8 +512,13 @@ func (t *Team) finishCollaborate(prompt string, memberResponses []string) (model
 
 // RunStream executes a task using the team with streaming response
 func (t *Team) RunStream(prompt string, fn func([]byte) error) error {
+	return t.RunStreamWithOptions(prompt, fn)
+}
+
+// RunStreamWithOptions is RunStream with the options of RunWithOptions.
+func (t *Team) RunStreamWithOptions(prompt string, fn func([]byte) error, opts ...RunOption) error {
 	// For now, convert to regular Run and stream the final result
-	response, err := t.Run(prompt)
+	response, err := t.RunWithOptions(prompt, opts...)
 	if err != nil {
 		return err
 	}
@@ -602,7 +650,7 @@ Guidelines:
 }
 
 // runCollaborateModeAsync executes collaboration mode with concurrent member execution
-func (t *Team) runCollaborateModeAsync(prompt string) (models.RunResponse, error) {
+func (t *Team) runCollaborateModeAsync(ctx context.Context, prompt string) (models.RunResponse, error) {
 	// Channel to collect member responses
 	type memberResult struct {
 		response string
@@ -615,7 +663,7 @@ func (t *Team) runCollaborateModeAsync(prompt string) (models.RunResponse, error
 	// Execute all members concurrently
 	for _, member := range t.members {
 		go func(m TeamMember) {
-			resp, err := m.Run(prompt)
+			resp, err := t.runMember(ctx, m, prompt)
 			if err != nil {
 				results <- memberResult{err: err, name: m.GetName()}
 				return
@@ -662,7 +710,7 @@ func (t *Team) runCollaborateModeAsync(prompt string) (models.RunResponse, error
 		},
 	}
 
-	finalResp, err := t.model.Invoke(t.ctx, synthesisMessages)
+	finalResp, err := t.model.Invoke(ctx, synthesisMessages)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
@@ -734,7 +782,7 @@ func (t *Team) loadSession() {
 }
 
 // detectConflicts analyzes member responses to identify conflicts
-func (t *Team) detectConflicts(responses []string) (bool, string) {
+func (t *Team) detectConflicts(ctx context.Context, responses []string) (bool, string) {
 	if len(responses) < 2 {
 		return false, ""
 	}
@@ -765,7 +813,7 @@ If no significant conflicts exist, respond with "NO CONFLICTS".`, strings.Join(r
 		},
 	}
 
-	resp, err := t.model.Invoke(t.ctx, messages)
+	resp, err := t.model.Invoke(ctx, messages)
 	if err != nil {
 		if t.debug {
 			fmt.Printf("Conflict detection failed: %v\n", err)
@@ -780,7 +828,7 @@ If no significant conflicts exist, respond with "NO CONFLICTS".`, strings.Join(r
 }
 
 // resolveConflicts uses AI to resolve conflicts between member responses
-func (t *Team) resolveConflicts(prompt string, responses []string, conflictAnalysis string) (string, error) {
+func (t *Team) resolveConflicts(ctx context.Context, prompt string, responses []string, conflictAnalysis string) (string, error) {
 	resolutionPrompt := fmt.Sprintf(`You are a conflict resolution specialist for a team of AI agents.
 
 Original Request: %s
@@ -814,7 +862,7 @@ Provide a clear, unified response that addresses the original request while reso
 		},
 	}
 
-	resp, err := t.model.Invoke(t.ctx, messages)
+	resp, err := t.model.Invoke(ctx, messages)
 	if err != nil {
 		return "", fmt.Errorf("conflict resolution failed: %w", err)
 	}
@@ -823,7 +871,7 @@ Provide a clear, unified response that addresses the original request while reso
 }
 
 // synthesizeResponses performs standard synthesis without conflict resolution
-func (t *Team) synthesizeResponses(prompt string, responses []string, synthesisPrompt string) (string, error) {
+func (t *Team) synthesizeResponses(ctx context.Context, prompt string, responses []string, synthesisPrompt string) (string, error) {
 	synthesisMessages := []models.Message{
 		{
 			Role:    models.TypeSystemRole,
@@ -835,7 +883,7 @@ func (t *Team) synthesizeResponses(prompt string, responses []string, synthesisP
 		},
 	}
 
-	finalResp, err := t.model.Invoke(t.ctx, synthesisMessages)
+	finalResp, err := t.model.Invoke(ctx, synthesisMessages)
 	if err != nil {
 		return "", err
 	}

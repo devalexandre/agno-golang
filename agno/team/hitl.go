@@ -37,10 +37,10 @@ type memberPause struct {
 
 // runMembersFrom runs members sequentially from index start, stopping at the
 // first member whose run pauses.
-func (t *Team) runMembersFrom(prompt string, start int, memberResponses []string) ([]string, *memberPause) {
-	for i := start; i < len(t.members); i++ {
+func (t *Team) runMembersFrom(ctx context.Context, prompt string, start int, memberResponses []string) ([]string, *memberPause) {
+	for i := start; i < len(t.members) && ctx.Err() == nil; i++ {
 		member := t.members[i]
-		memberResp, err := member.Run(prompt)
+		memberResp, err := t.runMember(ctx, member, prompt)
 		if err != nil {
 			if t.debug {
 				memberResponses = append(memberResponses, fmt.Sprintf("Member %d (%s) error: %v", i+1, member.GetName(), err))
@@ -82,7 +82,10 @@ func routeResponse(memberResponse models.RunResponse, model string) models.RunRe
 
 // pauseForMember records the paused team run and returns the PAUSED team
 // response carrying the member's requirements (tagged with member context).
-func (t *Team) pauseForMember(st *teamPausedRun, memberResp models.RunResponse) models.RunResponse {
+func (t *Team) pauseForMember(ctx context.Context, st *teamPausedRun, memberResp models.RunResponse) models.RunResponse {
+	if st.RunID == "" {
+		st.RunID = runIDOf(ctx)
+	}
 	if st.RunID == "" {
 		st.RunID = uuid.New().String()
 	}
@@ -153,13 +156,16 @@ func (t *Team) ContinueRun(ctx context.Context, run interface{}, requirements ..
 		return models.RunResponse{}, fmt.Errorf("member %s cannot be continued", member.GetName())
 	}
 
+	// The continued run can be cancelled under its ID, like a new one.
+	ctx, done := t.trackRun(runID, ctx)
+	defer done()
 	memberRun := st.MemberRun
 	memberResp, err := aw.agent.ContinueRun(ctx, &memberRun, given...)
 	if err != nil {
 		return memberResp, err
 	}
 	if memberResp.Status == models.RunStatusPaused {
-		return t.pauseForMember(st, memberResp), nil
+		return t.pauseForMember(ctx, st, memberResp), nil
 	}
 
 	t.hitl.mu.Lock()
@@ -172,23 +178,23 @@ func (t *Team) ContinueRun(ctx context.Context, run interface{}, requirements ..
 		response = routeResponse(memberResp, st.Model)
 	default:
 		responses := t.appendMemberResponse(st.MemberResponses, member, memberResp)
-		responses, pause := t.runMembersFrom(st.Prompt, st.MemberIndex+1, responses)
+		responses, pause := t.runMembersFrom(ctx, st.Prompt, st.MemberIndex+1, responses)
 		if pause != nil {
 			pause.state.Mode = st.Mode
 			pause.state.RunID = runID
-			return t.pauseForMember(pause.state, pause.memberResp), nil
+			return t.pauseForMember(ctx, pause.state, pause.memberResp), nil
 		}
 		if st.Mode == CollaborateMode {
-			response, err = t.finishCollaborate(st.Prompt, responses)
+			response, err = t.finishCollaborate(ctx, st.Prompt, responses)
 		} else {
-			response, err = t.finishCoordinate(st.Prompt, responses)
+			response, err = t.finishCoordinate(ctx, st.Prompt, responses)
 		}
 		if err != nil {
 			response.Status = models.RunStatusError
 			return response, err
 		}
 	}
-	if response, err = t.checkOutput(response); err != nil {
+	if response, err = t.checkOutput(ctx, response); err != nil {
 		response.RunID, response.Status = runID, models.RunStatusError
 		return response, err
 	}

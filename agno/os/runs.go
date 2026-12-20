@@ -651,7 +651,8 @@ func (os *AgentOS) teamRunsHandler(c *gin.Context) {
 		emit(sp.baseEvent("TeamRunStarted"))
 		start := time.Now()
 		var full strings.Builder
-		err := target.RunStream(sp.message, func(chunk []byte) error {
+		// The run stops, with its members, when ctx is cancelled.
+		err := target.RunStreamWithOptions(sp.message, func(chunk []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -661,7 +662,7 @@ func (os *AgentOS) teamRunsHandler(c *gin.Context) {
 			ev["content_type"] = "str"
 			emit(ev)
 			return nil
-		})
+		}, team.WithRunID(sp.runID), team.WithContext(ctx))
 		if err == nil && ctx.Err() != nil {
 			err = ctx.Err()
 		}
@@ -843,8 +844,13 @@ func (os *AgentOS) cancelRunHandler(c *gin.Context) {
 		return
 	}
 	os.runs.cancel(runID)
-	if componentType == "agents" {
+	switch componentType {
+	case "agents":
 		os.findAgent(id).CancelRun(runID)
+	case "teams":
+		if t := os.findTeam(id); t != nil {
+			t.CancelRun(runID)
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{})
 }

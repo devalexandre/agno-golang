@@ -10,9 +10,9 @@ import (
 
 // checkInput runs the input guardrails of the team and returns the prompt, which
 // they may have rewritten.
-func (t *Team) checkInput(prompt string) (string, error) {
+func (t *Team) checkInput(ctx context.Context, prompt string) (string, error) {
 	in := guardrails.NewInput(prompt)
-	err := guardrails.RunInputData(t.guardrailContext(), t.inputGuardrails, in, func() interface{} { return in.Content })
+	err := guardrails.RunInputData(ctx, t.inputGuardrails, in, func() interface{} { return in.Content })
 	if err != nil {
 		return "", fmt.Errorf("input validation failed: %w", err)
 	}
@@ -22,9 +22,9 @@ func (t *Team) checkInput(prompt string) (string, error) {
 // checkOutput runs the output guardrails of the team on the final answer and
 // returns the response, which they may have rewritten. A rejected answer is not
 // part of the returned response.
-func (t *Team) checkOutput(resp models.RunResponse) (models.RunResponse, error) {
+func (t *Team) checkOutput(ctx context.Context, resp models.RunResponse) (models.RunResponse, error) {
 	out := guardrails.NewOutput(resp.TextContent)
-	err := guardrails.RunOutputData(t.guardrailContext(), t.outputGuardrails, out, func() interface{} {
+	err := guardrails.RunOutputData(ctx, t.outputGuardrails, out, func() interface{} {
 		r := resp
 		r.TextContent = out.Content
 		return r
@@ -43,7 +43,8 @@ func (t *Team) checkOutput(resp models.RunResponse) (models.RunResponse, error) 
 	return resp, nil
 }
 
-func (t *Team) guardrailContext() context.Context {
+// baseContext is the context of the team, which every run derives from.
+func (t *Team) baseContext() context.Context {
 	if t.ctx == nil {
 		return context.Background()
 	}

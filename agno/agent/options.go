@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 )
 
@@ -49,6 +50,8 @@ type RunOptions struct {
 	SmartMemoryManager *SmartMemoryManagerOptions
 	// RunID sets the ID of this run (used by Agent.CancelRun). Generated when nil.
 	RunID *string
+	// Context stops the run when it is done; see WithContext.
+	Context context.Context
 
 	// OnInput receives the checked input of the run; see WithOnInput.
 	OnInput func(input string)

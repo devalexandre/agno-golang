@@ -54,6 +54,15 @@ func WithRunID(runID string) RunOption {
 	}
 }
 
+// WithContext stops the run when ctx is done, as Agent.CancelRun does. The run
+// keeps the values of the agent's own context; only the cancellation of ctx is
+// used. A team uses it to stop its members with the team run.
+func WithContext(ctx context.Context) RunOption {
+	return func(o *RunOptions) {
+		o.Context = ctx
+	}
+}
+
 // WithOnInput calls fn with the input as the model will receive it, after the
 // hooks and input guardrails accepted it and before the model is called. fn is
 // not called when the input is rejected.
@@ -77,6 +86,18 @@ func (a *Agent) executeRun(parent context.Context, options *RunOptions, fn func(
 	}
 	if parent == nil {
 		parent = a.ctxOrBackground()
+		if options != nil && options.Context != nil {
+			linked, cancel := context.WithCancelCause(parent)
+			if options.Context.Err() != nil {
+				cancel(context.Cause(options.Context))
+			}
+			stop := context.AfterFunc(options.Context, func() { cancel(context.Cause(options.Context)) })
+			defer func() {
+				stop()
+				cancel(nil)
+			}()
+			parent = linked
+		}
 	}
 
 	run, release := a.fork(options)
