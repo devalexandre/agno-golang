@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -120,6 +121,9 @@ type runSpec struct {
 	// checksInput is set when the component may reject or rewrite the message.
 	// The stored run then gets its input from recordRunInput, not from message.
 	checksInput bool
+	// redactInput, when set, removes from the message what the agents inside a
+	// team or workflow would hide. The stored run gets the result.
+	redactInput func(string) string
 	stream      bool
 	background  bool
 	auth        *RunAuthorization
@@ -188,6 +192,8 @@ func (os *AgentOS) recordRunStart(ctx context.Context, sp *runSpec) {
 	input := sp.message
 	if sp.checksInput {
 		input = ""
+	} else if sp.redactInput != nil {
+		input = sp.redactInput(input)
 	}
 	run := &RunRecord{
 		RunID: sp.runID, RunIndex: len(s.Runs), SessionID: sp.sessionID, UserID: sp.userID,
@@ -640,6 +646,7 @@ func (os *AgentOS) teamRunsHandler(c *gin.Context) {
 		return
 	}
 	sp := os.buildRunSpec(c, req, "teams", teamID, target.GetName(), true)
+	sp.redactInput = target.RedactInput
 	sp.execute = func(ctx context.Context, rs *runEventStream, emit func(map[string]interface{})) (interface{}, map[string]interface{}, error) {
 		emit(sp.baseEvent("TeamRunStarted"))
 		start := time.Now()
@@ -681,6 +688,7 @@ func (os *AgentOS) workflowRunsHandler(c *gin.Context) {
 		return
 	}
 	sp := os.buildRunSpec(c, req, "workflows", workflowID, target.Name, true)
+	sp.redactInput = target.RedactInput
 	sp.execute = func(ctx context.Context, rs *runEventStream, emit func(map[string]interface{})) (interface{}, map[string]interface{}, error) {
 		emit(sp.baseEvent("WorkflowStarted"))
 		start := time.Now()
@@ -695,6 +703,14 @@ func (os *AgentOS) workflowRunsHandler(c *gin.Context) {
 			for k, v := range ev.Metadata {
 				if _, exists := payload[k]; !exists {
 					payload[k] = v
+				}
+			}
+			// The events of background runs are stored with the run.
+			if in, ok := payload["input"].(map[string]interface{}); ok {
+				if text, ok := in["message"].(string); ok {
+					in = maps.Clone(in) // the event is shared with other handlers
+					in["message"] = sp.redactInput(text)
+					payload["input"] = in
 				}
 			}
 			if ev.Data != nil {

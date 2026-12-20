@@ -39,6 +39,13 @@ type OutputChecker interface {
 	CheckOutput(ctx context.Context, output *Output) error
 }
 
+// Redactor is implemented by guardrails that can remove sensitive data from a
+// text without checking it. Unlike a check, Redact has no side effects and never
+// rejects, so it can prepare text for storage or logs.
+type Redactor interface {
+	Redact(text string) string
+}
+
 // TextProvider is implemented by values that expose the text a guardrail should
 // inspect.
 type TextProvider interface {
@@ -267,6 +274,9 @@ func (c *Chain) CheckOutput(ctx context.Context, output *Output) error {
 	return RunOutput(ctx, c.Guardrails, output)
 }
 
+// Redact applies every guardrail in the chain that can redact.
+func (c *Chain) Redact(text string) string { return RedactText(c.Guardrails, text) }
+
 // GetName returns the chain name.
 func (c *Chain) GetName() string { return c.Name }
 
@@ -342,6 +352,16 @@ func RunOutput(ctx context.Context, gs []Guardrail, output *Output) error {
 		}
 	}
 	return nil
+}
+
+// RedactText applies to text every guardrail that implements Redactor.
+func RedactText(gs []Guardrail, text string) string {
+	for _, g := range gs {
+		if r, ok := g.(Redactor); ok {
+			text = r.Redact(text)
+		}
+	}
+	return text
 }
 
 // RunInputData is RunInput for callers that also have the original value of the

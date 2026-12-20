@@ -2,6 +2,7 @@ package os
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +18,9 @@ import (
 	"github.com/devalexandre/agno-golang/agno/guardrails"
 	"github.com/devalexandre/agno-golang/agno/models"
 	"github.com/devalexandre/agno-golang/agno/os/internal/hitltest"
+	"github.com/devalexandre/agno-golang/agno/team"
 	"github.com/devalexandre/agno-golang/agno/tools/toolkit"
+	v2 "github.com/devalexandre/agno-golang/agno/workflow/v2"
 )
 
 // streamFuncModel streams what its function returns.
@@ -234,6 +237,66 @@ func TestStoredRunInputIsTheCheckedInput(t *testing.T) {
 						assert.Equal(t, http.StatusOK, got.Code, path)
 						assert.NotContains(t, got.Body.String(), email, path)
 					}
+				}
+			})
+		}
+	}
+}
+
+// Teams and workflows store the message without what their agents would hide.
+func TestStoredTeamAndWorkflowInputIsRedacted(t *testing.T) {
+	const email, ssn = "john@example.com", "123-45-6789"
+	pii := func(mode guardrails.PIIMode) agent.Guardrail {
+		return guardrails.NewPIIDetectionGuardrail(guardrails.WithPIIMode(mode))
+	}
+	const redacted = "I am [REDACTED_EMAIL], [REDACTED_SSN]"
+	for name, tc := range map[string]struct {
+		cfg  agent.AgentConfig
+		want string
+	}{
+		"no guardrails": {want: "I am " + email + ", " + ssn},
+		"redact":        {cfg: agent.AgentConfig{InputGuardrails: []agent.Guardrail{pii(guardrails.PIIModeRedact)}}, want: redacted},
+		"chain":         {cfg: agent.AgentConfig{InputGuardrails: []agent.Guardrail{guardrails.NewChain("c", pii(guardrails.PIIModeRedact))}}, want: redacted},
+		"hook":          {cfg: agent.AgentConfig{PreRunHooks: agent.GuardrailHooks(pii(guardrails.PIIModeRedact))}, want: redacted},
+		"block":         {cfg: agent.AgentConfig{InputGuardrails: []agent.Guardrail{pii(guardrails.PIIModeBlock)}}, want: redacted},
+	} {
+		for _, kind := range []string{"teams", "workflows"} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				tc.cfg.Context, tc.cfg.Name, tc.cfg.Model = context.Background(), "member", stubModel{}
+				member, err := agent.NewAgent(tc.cfg)
+				require.NoError(t, err)
+				step, err := v2.NewStep(v2.WithName("s"), v2.WithAgent(member), v2.WithMaxRetries(0))
+				require.NoError(t, err)
+				o, r := newParityOS(t, AgentOSOptions{
+					Teams: []*team.Team{team.NewTeam(team.TeamConfig{
+						Context: context.Background(), Name: "unit", Model: stubModel{}, Members: []*agent.Agent{member},
+					})},
+					Workflows: []*v2.Workflow{v2.NewWorkflow(v2.WithWorkflowName("unit"), v2.WithWorkflowID("unit"), v2.WithWorkflowSteps([]interface{}{step}))},
+				})
+				w := doJSON(r, "POST", "/"+kind+"/unit/runs", map[string]interface{}{
+					"message": "I am " + email + ", " + ssn, "session_id": "s", "stream": true, "background": true,
+				})
+				require.Less(t, w.Code, 300, w.Body.String())
+				var stored []byte
+				var run RunRecord
+				require.Eventually(t, func() bool {
+					o.sessionMu.Lock()
+					defer o.sessionMu.Unlock()
+					s, err := o.primaryDB().GetSession(context.Background(), "s")
+					if err != nil || s == nil || len(s.Runs) == 0 || s.Runs[0].Status == string(models.RunStatusRunning) {
+						return false
+					}
+					run = *s.Runs[0]
+					stored, err = json.Marshal(s)
+					return err == nil
+				}, 5*time.Second, 5*time.Millisecond)
+				assert.Equal(t, tc.want, run.RunInput)
+				assert.NotEmpty(t, run.Events)
+				// The leader of a team receives the original message, and the
+				// stub repeats it in the answer, so only check workflows.
+				if tc.want == redacted && kind == "workflows" {
+					assert.NotContains(t, string(stored), email)
+					assert.NotContains(t, string(stored), ssn)
 				}
 			})
 		}
