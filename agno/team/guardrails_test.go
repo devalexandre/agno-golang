@@ -174,3 +174,32 @@ func TestTeamGuardrailsApplyToContinuedRuns(t *testing.T) {
 		t.Errorf("rejected answer returned: %+v %v", resp, err)
 	}
 }
+
+// thinkingModel adds a thought to its answer.
+type thinkingModel struct{ memberModel }
+
+func (*thinkingModel) Invoke(context.Context, []models.Message, ...models.Option) (*models.MessageResponse, error) {
+	return &models.MessageResponse{Role: "assistant", Content: "ok", Thinking: "ask mary@example.com"}, nil
+}
+
+func TestTeamGuardrailsRedactTheThinkingOfTheMember(t *testing.T) {
+	a, err := agent.NewAgent(agent.AgentConfig{Name: "member", Model: &thinkingModel{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gs := range [][]guardrails.Guardrail{nil, {guardrails.NewPIIDetectionGuardrail()}} {
+		r, err := NewTeam(TeamConfig{
+			Context: context.Background(), Name: "desk", Mode: RouteMode, Model: &thinkingModel{}, Members: []*agent.Agent{a}, OutputGuardrails: gs,
+		}).Run("hi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "ask mary@example.com"
+		if gs != nil {
+			want = "ask [REDACTED_EMAIL]"
+		}
+		if got := r.Messages[0].Thinking; got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
