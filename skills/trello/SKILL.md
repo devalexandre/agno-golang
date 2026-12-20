@@ -3,8 +3,7 @@ name: trello
 description: "Manage Trello boards, lists, and cards via the Trello REST API."
 metadata:
   version: "1.0.0"
-  requires:
-    env: ["TRELLO_API_KEY", "TRELLO_TOKEN"]
+  requires-env: "TRELLO_API_KEY TRELLO_TOKEN"
 ---
 
 # Trello Skill

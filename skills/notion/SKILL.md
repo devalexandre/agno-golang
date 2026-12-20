@@ -3,8 +3,7 @@ name: notion
 description: "Notion API for creating and managing pages, databases, and blocks. Use when working with Notion workspaces."
 metadata:
   version: "1.0.0"
-  requires:
-    env: ["NOTION_API_KEY"]
+  requires-env: "NOTION_API_KEY"
 ---
 
 # Notion Skill

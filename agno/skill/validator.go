@@ -91,11 +91,16 @@ func validateLicense(license string) []string {
 	return nil
 }
 
+// validateAllowedTools accepts the space-separated string of the Agent Skills
+// specification and the YAML list this package used before.
 func validateAllowedTools(allowedTools interface{}) []string {
 	var errors []string
+	if _, ok := allowedTools.(string); ok {
+		return nil
+	}
 	list, ok := allowedTools.([]interface{})
 	if !ok {
-		return []string{"Field 'allowed-tools' must be a list"}
+		return []string{"Field 'allowed-tools' must be a string or a list"}
 	}
 	for _, item := range list {
 		if _, ok := item.(string); !ok {

@@ -86,6 +86,26 @@ func (st *SkillsTool) GetInstructions(params GetInstructionsParams) (interface{}
 		}), nil
 	}
 
+	if s.Remote != nil {
+		instructions, err := remoteInstructions(s.Remote)
+		if err != nil {
+			return marshalJSON(map[string]interface{}{
+				"error":      fmt.Sprintf("Error reading remote skill: %v", err),
+				"skill_name": params.SkillName,
+				"source":     s.Remote.Origin(),
+			}), nil
+		}
+		return marshalJSON(map[string]interface{}{
+			"skill_name":           s.Name,
+			"source":               s.Remote.Origin(),
+			"untrusted":            true,
+			"description":          s.Description,
+			"instructions":         instructions,
+			"available_scripts":    s.Scripts,
+			"available_references": s.References,
+		}), nil
+	}
+
 	return marshalJSON(map[string]interface{}{
 		"skill_name":           s.Name,
 		"description":          s.Description,
@@ -120,6 +140,10 @@ func (st *SkillsTool) GetReference(params GetReferenceParams) (interface{}, erro
 			"error":                fmt.Sprintf("Reference '%s' not found in skill '%s'", params.ReferencePath, params.SkillName),
 			"available_references": s.References,
 		}), nil
+	}
+
+	if s.Remote != nil {
+		return remoteFile(s, "reference_path", params.ReferencePath), nil
 	}
 
 	// Validate path to prevent path traversal attacks
@@ -173,6 +197,18 @@ func (st *SkillsTool) GetScript(params GetScriptParams) (interface{}, error) {
 			"error":             fmt.Sprintf("Script '%s' not found in skill '%s'", params.ScriptPath, params.SkillName),
 			"available_scripts": s.Scripts,
 		}), nil
+	}
+
+	if s.Remote != nil {
+		if params.Execute {
+			return marshalJSON(map[string]interface{}{
+				"error":       "Scripts of a remote skill cannot be executed, only read",
+				"skill_name":  params.SkillName,
+				"script_path": params.ScriptPath,
+				"source":      s.Remote.Origin(),
+			}), nil
+		}
+		return remoteFile(s, "script_path", params.ScriptPath), nil
 	}
 
 	// Validate path to prevent path traversal attacks
@@ -232,6 +268,24 @@ func (st *SkillsTool) GetScript(params GetScriptParams) (interface{}, error) {
 		"stderr":      result.Stderr,
 		"returncode":  result.ReturnCode,
 	}), nil
+}
+
+// remoteFile reads a listed file of a remote skill. pathKey is the name the tool
+// uses for the path in its result.
+func remoteFile(s *Skill, pathKey, path string) string {
+	result := map[string]interface{}{
+		"skill_name": s.Name,
+		pathKey:      path,
+		"source":     s.Remote.Origin(),
+	}
+	content, err := readRemote(s.Remote, path)
+	if err != nil {
+		result["error"] = fmt.Sprintf("Error reading remote file: %v", err)
+	} else {
+		result["untrusted"] = true
+		result["content"] = content
+	}
+	return marshalJSON(result)
 }
 
 // marshalJSON marshals a value to a JSON string, returning empty object on error.

@@ -3,8 +3,7 @@ name: coding-agent
 description: "Orchestrate external coding agents (Claude Code, Codex CLI, OpenCode) via background processes for automated code tasks, PR reviews, and parallel issue fixing."
 metadata:
   version: "1.0.0"
-  requires:
-    any-bins: ["claude", "codex", "opencode"]
+  requires-any-bins: "claude codex opencode"
 ---
 
 # Coding Agent Skill

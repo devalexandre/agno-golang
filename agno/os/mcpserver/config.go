@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/devalexandre/agno-golang/agno/os/component"
+	"github.com/devalexandre/agno-golang/agno/skill"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -104,6 +105,12 @@ type Config struct {
 	// Tools are custom tools (see FromToolkit for Agno toolkits).
 	Tools []CustomTool
 
+	// Skills publishes the active skills through the MCP Skills extension
+	// (io.modelcontextprotocol/skills): skills/list, skills/get and one resource
+	// per file. Every non-hidden file in a skill folder is served to whoever can
+	// reach the server. Files are read once, by New; changes need a new server.
+	Skills *skill.Skills
+
 	// ResultMode is "trimmed" (default) or "full".
 	ResultMode string
 
@@ -143,7 +150,9 @@ type Config struct {
 
 	// AllowedHosts enables DNS-rebinding protection (Host/Origin checks) with
 	// localhost always allowed. Nil on an open server means localhost-only.
-	AllowedHosts   []string
+	AllowedHosts []string
+	// AllowedOrigins are the browser origins ("https://app.example.com") that may
+	// call the transport from another host.
 	AllowedOrigins []string
 	// DisableHostCheck opts an open server out of the localhost-only default.
 	DisableHostCheck bool

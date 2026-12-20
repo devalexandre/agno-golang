@@ -67,9 +67,9 @@ func New(reg *component.Registry, cfg *Config) (*Server, error) {
 		version = "1.0.0"
 	}
 	s.cfg.Version = version
-	var opts *mcp.ServerOptions
-	if s.cfg.Instructions != "" {
-		opts = &mcp.ServerOptions{Instructions: s.cfg.Instructions}
+	opts := &mcp.ServerOptions{Instructions: s.cfg.Instructions}
+	if s.cfg.Skills != nil {
+		opts.Capabilities = skillsCapabilities()
 	}
 	s.mcp = mcp.NewServer(&mcp.Implementation{Name: name, Version: version}, opts)
 
@@ -85,8 +85,19 @@ func New(reg *component.Registry, cfg *Config) (*Server, error) {
 	if err := s.registerExposures(); err != nil {
 		return nil, err
 	}
-	s.transport = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp },
-		&mcp.StreamableHTTPOptions{Stateless: s.cfg.Stateless, JSONResponse: s.cfg.JSONResponse})
+	if err := s.registerSkills(); err != nil {
+		return nil, err
+	}
+	// The SDK stopped rejecting cross-origin browser requests by default in
+	// v1.6.0, so the check is done here.
+	protection := http.NewCrossOriginProtection()
+	for _, o := range s.cfg.AllowedOrigins {
+		if err := protection.AddTrustedOrigin(o); err != nil {
+			return nil, fmt.Errorf("mcp: AllowedOrigins: %w", err)
+		}
+	}
+	s.transport = protection.Handler(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp },
+		&mcp.StreamableHTTPOptions{Stateless: s.cfg.Stateless, JSONResponse: s.cfg.JSONResponse}))
 	return s, nil
 }
 

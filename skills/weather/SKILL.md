@@ -3,8 +3,7 @@ name: weather
 description: "Get current weather and forecasts using free services (no API key required)."
 metadata:
   version: "1.0.0"
-  requires:
-    bins: ["curl"]
+  requires-bins: "curl"
 ---
 
 # Weather Skill
