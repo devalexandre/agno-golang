@@ -1767,7 +1767,9 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 	if err := a.checkCancelled(); err != nil {
 		return models.RunResponse{}, err
 	}
-	if shown := hitlRec.shownText(); shown != "" && len(resp.ToolCalls) == 0 {
+	// Without results, the model client left the tool calls for the agent to run.
+	pendingCalls := len(resp.ToolCalls) > 0 && len(resp.ToolResults) == 0
+	if shown := hitlRec.shownText(); shown != "" && !pendingCalls {
 		resp.Content = shown + "\n\n" + resp.Content
 	}
 
@@ -1890,8 +1892,8 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 		return runResponse, nil
 	}
 
-	// Process tool calls if present (legacy path for non-ChainTool mode or when ToolResults not available)
-	if len(resp.ToolCalls) > 0 {
+	// Run the tool calls the model client did not run
+	if pendingCalls {
 		utils.InfoPanel(fmt.Sprintf("Processing %d tool calls", len(resp.ToolCalls)))
 
 		// Execute tool calls and get final result
@@ -2073,8 +2075,8 @@ func (a *Agent) print_response(prompt string, markdown bool) {
 		fmt.Printf("DEBUG: Response model: %s\n", resp.Model)
 	}
 
-	// Process tool calls if present
-	if len(resp.ToolCalls) > 0 {
+	// Run the tool calls the model client did not run
+	if len(resp.ToolCalls) > 0 && len(resp.ToolResults) == 0 {
 		if a.debug {
 			utils.InfoPanel(fmt.Sprintf("Processing %d tool calls", len(resp.ToolCalls)))
 		}
