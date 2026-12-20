@@ -302,3 +302,36 @@ func TestStoredTeamAndWorkflowInputIsRedacted(t *testing.T) {
 		}
 	}
 }
+
+// With guardrails on the team, neither the leader nor the store gets the data.
+func TestTeamGuardrailsProtectTheStoredRun(t *testing.T) {
+	const email = "john@example.com"
+	member, err := agent.NewAgent(agent.AgentConfig{Context: context.Background(), Name: "member", Model: stubModel{}})
+	require.NoError(t, err)
+	for mode, status := range map[guardrails.PIIMode]models.RunStatus{
+		guardrails.PIIModeRedact: models.RunStatusCompleted,
+		guardrails.PIIModeBlock:  models.RunStatusError,
+	} {
+		t.Run(string(mode), func(t *testing.T) {
+			pii := []guardrails.Guardrail{guardrails.NewPIIDetectionGuardrail(guardrails.WithPIIMode(mode))}
+			o, r := newParityOS(t, AgentOSOptions{Teams: []*team.Team{team.NewTeam(team.TeamConfig{
+				Context: context.Background(), Name: "unit", Model: stubModel{}, Members: []*agent.Agent{member},
+				InputGuardrails: pii, OutputGuardrails: pii,
+			})}})
+			w := doJSON(r, "POST", "/teams/unit/runs", map[string]interface{}{"message": "I am " + email, "session_id": "s"})
+			assert.NotContains(t, w.Body.String(), email)
+			require.Eventually(t, func() bool {
+				o.sessionMu.Lock()
+				defer o.sessionMu.Unlock()
+				s, err := o.primaryDB().GetSession(context.Background(), "s")
+				if err != nil || s == nil || s.Runs[0].Status != string(status) {
+					return false
+				}
+				stored, err := json.Marshal(s)
+				assert.NotContains(t, string(stored), email)
+				assert.Equal(t, "I am [REDACTED_EMAIL]", s.Runs[0].RunInput)
+				return err == nil
+			}, 5*time.Second, 5*time.Millisecond)
+		})
+	}
+}

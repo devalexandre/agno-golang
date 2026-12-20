@@ -188,6 +188,10 @@ func (t *Team) ContinueRun(ctx context.Context, run interface{}, requirements ..
 			return response, err
 		}
 	}
+	if response, err = t.checkOutput(response); err != nil {
+		response.RunID, response.Status = runID, models.RunStatusError
+		return response, err
+	}
 	response.RunID = runID
 	response.Status = models.RunStatusCompleted
 	if t.memory != nil || t.storage != nil {
