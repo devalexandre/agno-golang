@@ -171,6 +171,12 @@ type Canceller interface {
 	CancelRun(ctx context.Context, runID string) (bool, error)
 }
 
+// InputRedactor is implemented by components whose guardrails hide sensitive
+// data. RedactInput removes that data from a text, so it can be stored.
+type InputRedactor interface {
+	RedactInput(text string) string
+}
+
 // ErrNotSupported is returned when a component lacks an optional capability.
 var ErrNotSupported = errors.New("operation not supported by this component")
 
