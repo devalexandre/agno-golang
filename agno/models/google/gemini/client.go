@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/devalexandre/agno-golang/agno/models"
+	"github.com/devalexandre/agno-golang/agno/tools"
 	"github.com/devalexandre/agno-golang/agno/tools/toolkit"
 	"github.com/devalexandre/agno-golang/agno/utils"
 	"google.golang.org/genai"
@@ -46,9 +47,11 @@ func NewClient(options ...models.OptionClient) (*Client, error) {
 			location = "us-central1"
 		}
 		client, err := genai.NewClient(ctx, &genai.ClientConfig{
-			Backend:  genai.BackendVertexAI,
-			Project:  project,
-			Location: location,
+			Backend:     genai.BackendVertexAI,
+			Project:     project,
+			Location:    location,
+			HTTPClient:  opts.HTTPClient,
+			HTTPOptions: genai.HTTPOptions{BaseURL: opts.BaseURL},
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to create Vertex AI client: %w", err)
@@ -65,8 +68,10 @@ func NewClient(options ...models.OptionClient) (*Client, error) {
 	}
 
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:  apiKey,
-		Backend: genai.BackendGeminiAPI,
+		APIKey:      apiKey,
+		Backend:     genai.BackendGeminiAPI,
+		HTTPClient:  opts.HTTPClient,
+		HTTPOptions: genai.HTTPOptions{BaseURL: opts.BaseURL},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Gemini client: %w", err)
@@ -80,258 +85,270 @@ func NewClient(options ...models.OptionClient) (*Client, error) {
 	}, nil
 }
 
-// CreateChatCompletion implements simple chat completion (non-streaming)
-func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Message, options ...models.Option) (*CompletionResponse, error) {
-	//debug system instruction
-	debugmod := ctx.Value(models.DebugKey)
-	showToolsCall := ctx.Value(models.ShowToolsCallKey)
+// maxToolRounds caps how many times in a row the model may ask for tools
+// before it must answer in text.
+const maxToolRounds = 32
 
+// request is what a call sends: the conversation, its settings and the tools
+// the model may call.
+type request struct {
+	contents []*genai.Content
+	config   *genai.GenerateContentConfig
+	tools    map[string]toolkit.Tool
+	options  *models.CallOptions
+	show     bool
+}
+
+func (c *Client) newRequest(ctx context.Context, messages []models.Message, options []models.Option) *request {
 	callOptions := models.DefaultCallOptions()
 	for _, opt := range options {
 		opt(callOptions)
 	}
+	declarations, tools, _ := c.prepareTools(callOptions.ToolCall)
 
-	// Prepare tools if any
-	functionDeclarations, maptools, names := c.prepareTools(callOptions.ToolCall)
-
-	// Initial system prompt (se existir)
-	var systemInstruction *genai.Content
-	// get system instruction in messages (se existir)
+	var system *genai.Content
 	for _, msg := range messages {
 		if msg.Role == models.TypeSystemRole {
-			systemInstruction = &genai.Content{
-				Parts: []*genai.Part{
-					{Text: msg.Content},
-				},
-			}
+			system = &genai.Content{Parts: []*genai.Part{{Text: msg.Content}}}
 		}
 	}
-
-	//remove system message from the message list
-	messages = removeSystemMessage(messages)
-
-	// Prepare content (messages)
-	contents := toContents(messages)
-
-	// Prepare configuration
 	config := &genai.GenerateContentConfig{
-		SystemInstruction: systemInstruction,
+		SystemInstruction: system,
 		Temperature:       callOptions.Temperature,
 		TopP:              callOptions.TopP,
 		FrequencyPenalty:  callOptions.FrequencyPenalty,
 		PresencePenalty:   callOptions.PresencePenalty,
 	}
-
-	// Add tools if declared
-	if len(functionDeclarations) > 0 {
-		config.Tools = []*genai.Tool{{FunctionDeclarations: functionDeclarations}}
+	if callOptions.MaxTokens != nil {
+		config.MaxOutputTokens = int32(*callOptions.MaxTokens)
+	}
+	if len(declarations) > 0 {
+		// AUTO: the model calls tools while it needs them, then answers.
+		config.Tools = []*genai.Tool{{FunctionDeclarations: declarations}}
 		config.ToolConfig = &genai.ToolConfig{
-			FunctionCallingConfig: &genai.FunctionCallingConfig{
-				Mode:                 genai.FunctionCallingConfigModeAny,
-				AllowedFunctionNames: names,
-			},
+			FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAuto},
 		}
 	}
-	//shwo debug user instruction
-	if debugmod != nil && debugmod.(bool) {
-		debug := "[Prompt] \n"
-		debug += contents[len(contents)-1].Parts[0].Text + "\n"
-
-		debug = "\n[System Instruction]\n"
-		debug += systemInstruction.Parts[0].Text + "\n"
-		utils.DebugPanel(debug)
+	contents := toContents(removeSystemMessage(messages))
+	if debug, _ := ctx.Value(models.DebugKey).(bool); debug {
+		text := "[Gemini] model=" + c.model
+		if system != nil {
+			text += "\n[System Instruction]\n" + system.Parts[0].Text
+		}
+		if n := len(contents); n > 0 && len(contents[n-1].Parts) > 0 {
+			text += "\n[Prompt]\n" + contents[n-1].Parts[0].Text
+		}
+		utils.DebugPanel(text)
 	}
+	show, _ := ctx.Value(models.ShowToolsCallKey).(bool)
+	return &request{contents: contents, config: config, tools: tools, options: callOptions, show: show}
+}
 
-	resp, err := c.genaiClient.Models.GenerateContent(ctx, c.model, contents, config)
+// answerCalls runs the calls of a model turn and adds the turn and the
+// answers to the conversation: the model turn as the model sent it (thought
+// signatures included, which Gemini requires back), then one function
+// response for each call. After the last allowed round the tools are taken
+// away, so the model answers in text.
+func (r *request) answerCalls(turn *genai.Content, calls []*genai.FunctionCall, round int) []models.ToolResult {
+	type answer struct {
+		part   *genai.Part
+		result models.ToolResult
+	}
+	answers := toolkit.RunCalls(len(calls), r.options.ParallelToolCalls, func(i int) answer {
+		call := calls[i]
+		args, _ := json.Marshal(call.Args)
+		result := models.ToolResult{ToolName: call.Name, ToolInput: string(args)}
+		reply := func(response map[string]any) answer {
+			return answer{&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: call.ID, Name: call.Name, Response: response}}, result}
+		}
+		tool, ok := r.tools[call.Name]
+		if !ok {
+			result.Error = fmt.Sprintf("tool %q not found", call.Name)
+			return reply(map[string]any{"error": result.Error})
+		}
+		if r.show {
+			utils.ToolCallPanel(fmt.Sprintf("🚀 Running tool %s with args: %s", call.Name, args))
+		}
+		res, err := toolkit.SafeExecute(tool, call.Name, args)
+		if err != nil {
+			// The model reads the error and can explain it or try another way.
+			result.Error = err.Error()
+			return reply(map[string]any{"error": err.Error()})
+		}
+		result.Result = res
+		if r.show {
+			utils.ToolCallPanel(fmt.Sprintf("✅ Tool %s finished", call.Name))
+		}
+		return reply(map[string]any{"output": jsonValue(res)})
+	})
+
+	if turn.Role == "" {
+		turn.Role = genai.RoleModel
+	}
+	responses := &genai.Content{Role: genai.RoleUser}
+	results := make([]models.ToolResult, len(answers))
+	for i, a := range answers {
+		responses.Parts = append(responses.Parts, a.part)
+		results[i] = a.result
+	}
+	r.contents = append(r.contents, turn, responses)
+	if round+1 >= maxToolRounds {
+		r.config.Tools, r.config.ToolConfig = nil, nil
+	}
+	return results
+}
+
+// jsonValue turns a tool result into a value the API can carry.
+func jsonValue(v interface{}) any {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	data, err := json.Marshal(v)
 	if err != nil {
-		return nil, err
+		return fmt.Sprint(v)
 	}
+	var out any
+	if json.Unmarshal(data, &out) != nil {
+		return string(data)
+	}
+	return out
+}
 
-	var resultContents []*genai.Content
-
-	// Check tool call
-	if len(resp.FunctionCalls()) > 0 {
-		for _, toolCall := range resp.FunctionCalls() {
-
-			tool, ok := maptools[toolCall.Name]
-			if !ok {
-				return nil, fmt.Errorf("tool %q not found", toolCall.Name)
-			}
-			// Convert tool arguments map[string]interface {} to JSON
-			args, err := json.Marshal(toolCall.Args)
-			if err != nil {
-				return nil, err
-			}
-
-			if showToolsCall != nil && showToolsCall.(bool) {
-				debug := fmt.Sprintf("Tool %s \n", toolCall.Name)
-				debug += fmt.Sprintf("Args: %s \n", string(args))
-				utils.ToolCallPanel(debug)
-			}
-
-			// Execute the tool
-			toolResult, err := tool.Execute(toolCall.Name, args)
-			if err != nil {
-				return nil, fmt.Errorf("tool execution failed: %w", err)
-			}
-
-			resultContents = append(resultContents, &genai.Content{
-				Role: "user",
-				Parts: []*genai.Part{{
-					Text: fmt.Sprintf("The result of tool %s is: %v", toolCall.Name, toolResult),
-				}},
-			})
-
-		}
-
-		finalResp, err := c.genaiClient.Models.GenerateContent(ctx, c.model, resultContents, nil)
+// CreateChatCompletion asks the model and runs the tools it calls, round after
+// round, until it answers in text.
+func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Message, options ...models.Option) (*CompletionResponse, error) {
+	r := c.newRequest(ctx, messages, options)
+	var calls []tools.ToolCall
+	var results []models.ToolResult
+	for round := 0; ; round++ {
+		resp, err := c.genaiClient.Models.GenerateContent(ctx, c.model, r.contents, r.config)
 		if err != nil {
 			return nil, err
 		}
-
-		return buildCompletionResponse(c.model, finalResp), nil
+		fcalls := resp.FunctionCalls()
+		if len(fcalls) == 0 || len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
+			out := buildCompletionResponse(c.model, resp)
+			out.Choices[0].Message.ToolCalls = calls
+			out.Choices[0].Message.ToolResults = results
+			return out, nil
+		}
+		calls = append(calls, toToolCalls(fcalls)...)
+		results = append(results, r.answerCalls(resp.Candidates[0].Content, fcalls, round)...)
 	}
-
-	// Normal flow
-	return buildCompletionResponse(c.model, resp), nil
 }
 
-// StreamChatCompletion streams responses
+// StreamChatCompletion streams the answer as it is written. When the model
+// calls tools, they run and the model goes on, streaming the text of every
+// round. Reasoning the model shares (thought parts) streams inside <think>
+// tags.
 func (c *Client) StreamChatCompletion(ctx context.Context, messages []models.Message, options ...models.Option) error {
-	debugmod := ctx.Value(models.DebugKey)
-	showToolsCall := ctx.Value(models.ShowToolsCallKey)
-
-	callOptions := models.DefaultCallOptions()
-	for _, opt := range options {
-		opt(callOptions)
+	r := c.newRequest(ctx, messages, options)
+	send := func(text string) error {
+		if r.options.StreamingFunc == nil || text == "" {
+			return nil
+		}
+		return r.options.StreamingFunc(ctx, []byte(text))
 	}
-
-	functionDeclarations, maptools, names := c.prepareTools(callOptions.ToolCall)
-
-	var systemInstruction *genai.Content
-	for _, msg := range messages {
-		if msg.Role == models.TypeSystemRole {
-			systemInstruction = &genai.Content{
-				Parts: []*genai.Part{
-					{Text: msg.Content},
-				},
+	thinking := false
+	for round := 0; ; round++ {
+		turn := &genai.Content{Role: genai.RoleModel}
+		var fcalls []*genai.FunctionCall
+		for chunk, err := range c.genaiClient.Models.GenerateContentStream(ctx, c.model, r.contents, r.config) {
+			if err != nil {
+				return err
+			}
+			if len(chunk.Candidates) == 0 || chunk.Candidates[0].Content == nil {
+				continue
+			}
+			for _, part := range chunk.Candidates[0].Content.Parts {
+				turn.Parts = append(turn.Parts, part)
+				switch {
+				case part.FunctionCall != nil:
+					fcalls = append(fcalls, part.FunctionCall)
+				case part.Thought && part.Text != "":
+					text := part.Text
+					if !thinking {
+						thinking, text = true, "<think>"+text
+					}
+					if err := send(text); err != nil {
+						return err
+					}
+				case part.Text != "":
+					text := part.Text
+					if thinking {
+						thinking, text = false, "</think>"+text
+					}
+					if err := send(text); err != nil {
+						return err
+					}
+				}
 			}
 		}
-	}
-	messages = removeSystemMessage(messages)
-
-	if debugmod != nil && debugmod.(bool) {
-		debug := "[Prompt] \n" + systemInstruction.Parts[0].Text + "\n"
-		utils.DebugPanel(debug)
-
-	}
-
-	config := &genai.GenerateContentConfig{
-		SystemInstruction: systemInstruction,
-		Temperature:       callOptions.Temperature,
-		TopP:              callOptions.TopP,
-		FrequencyPenalty:  callOptions.FrequencyPenalty,
-		PresencePenalty:   callOptions.PresencePenalty,
-	}
-
-	// Add tools if declared
-	if len(functionDeclarations) > 0 {
-		config.Tools = []*genai.Tool{{FunctionDeclarations: functionDeclarations}}
-		config.ToolConfig = &genai.ToolConfig{
-			FunctionCallingConfig: &genai.FunctionCallingConfig{
-				Mode:                 genai.FunctionCallingConfigModeAny,
-				AllowedFunctionNames: names,
-			},
-		}
-	}
-
-	// Convert messages to contents for the API
-	contents := toContents(messages)
-
-	var resultContents []*genai.Content
-
-	for chunk, err := range c.genaiClient.Models.GenerateContentStream(ctx, c.model, contents, config) {
-		if err != nil {
-			fmt.Printf("Error reading from stream: %v\n", err)
+		if len(fcalls) == 0 {
 			break
 		}
-
-		// ✅ Processa todas as tools no chunk
-		if len(chunk.FunctionCalls()) > 0 {
-			for _, toolCall := range chunk.FunctionCalls() {
-				tool, ok := maptools[toolCall.Name]
-				if !ok {
-					fmt.Printf("Tool %q not found\n", toolCall.Name)
-					continue
-				}
-
-				args, err := json.Marshal(toolCall.Args)
-				if err != nil {
-					fmt.Printf("Failed to marshal tool args: %v\n", err)
-					continue
-				}
-
-				if showToolsCall != nil && showToolsCall.(bool) {
-					startTool := fmt.Sprintf("🚀 Running tool %s with args: %s", toolCall.Name, string(args))
-					utils.ToolCallPanel(startTool)
-
-				}
-
-				toolResult, err := tool.Execute(toolCall.Name, args)
-				if err != nil {
-					fmt.Printf("Tool execution failed: %v\n", err)
-					continue
-				}
-
-				// Acumula os resultados
-				resultContents = append(resultContents, &genai.Content{
-					Role: "user",
-					Parts: []*genai.Part{{
-						Text: fmt.Sprintf("The result of tool %s is: %v", toolCall.Name, toolResult),
-					}},
-				})
-
-				if showToolsCall != nil && showToolsCall.(bool) {
-					endTool := fmt.Sprintf("✅ Tool %s finished", toolCall.Name)
-					utils.ToolCallPanel(endTool)
-				}
-
-			}
-
-			// Depois de processar todas as tools, gera a resposta final
-			if len(resultContents) > 0 {
-				for resp, err := range c.genaiClient.Models.GenerateContentStream(ctx, c.model, resultContents, nil) {
-					if err != nil {
-						fmt.Printf("Error reading from final stream: %v\n", err)
-						break
-					}
-
-					if resp.Text() != "" {
-						if callOptions.StreamingFunc != nil {
-							callOptions.StreamingFunc(ctx, []byte(resp.Text()))
-						}
-					}
-
-				}
-			}
-		}
-
-		if len(functionDeclarations) == 0 {
-			if chunk.Text() != "" {
-				if callOptions.StreamingFunc != nil {
-					callOptions.StreamingFunc(ctx, []byte(chunk.Text()))
-				}
-			}
-		}
+		r.answerCalls(turn, fcalls, round)
 	}
-
+	if thinking {
+		return send("</think>")
+	}
 	return nil
 }
 
-// Helper: convert messages to contents
+// toToolCalls reports the calls the model made, in the shape of the other
+// providers.
+func toToolCalls(calls []*genai.FunctionCall) []tools.ToolCall {
+	out := make([]tools.ToolCall, len(calls))
+	for i, call := range calls {
+		args, _ := json.Marshal(call.Args)
+		out[i] = tools.ToolCall{ID: call.ID, Type: "function", Function: tools.FunctionCall{Name: call.Name, Arguments: string(args)}}
+	}
+	return out
+}
+
+// toContents turns the conversation into Gemini contents. The assistant is the
+// "model" role; its tool calls become function calls, and the tool messages
+// that answer them become function responses, together in one user turn.
 func toContents(messages []models.Message) []*genai.Content {
 	var contents []*genai.Content
+	names := map[string]string{} // tool call ID -> tool name
 	for _, msg := range messages {
+		switch msg.Role {
+		case models.TypeToolRole:
+			name, id := "", ""
+			if msg.ToolCallID != nil {
+				id = *msg.ToolCallID
+				name = names[id]
+			}
+			if name == "" {
+				// Without its call the answer can only be read as text.
+				contents = append(contents, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: msg.Content}}})
+				continue
+			}
+			part := &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: id, Name: name, Response: map[string]any{"output": msg.Content}}}
+			if n := len(contents); n > 0 && contents[n-1].Role == genai.RoleUser && contents[n-1].Parts[0].FunctionResponse != nil {
+				contents[n-1].Parts = append(contents[n-1].Parts, part)
+			} else {
+				contents = append(contents, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{part}})
+			}
+			continue
+		case models.TypeAssistantRole:
+			parts := []*genai.Part{}
+			if msg.Content != "" {
+				parts = append(parts, &genai.Part{Text: msg.Content})
+			}
+			for _, tc := range msg.ToolCalls {
+				var args map[string]any
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				names[tc.ID] = tc.Function.Name
+				parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: tc.ID, Name: tc.Function.Name, Args: args}})
+			}
+			if len(parts) == 0 {
+				parts = append(parts, &genai.Part{Text: ""})
+			}
+			contents = append(contents, &genai.Content{Role: genai.RoleModel, Parts: parts})
+			continue
+		}
 		parts := make([]*genai.Part, 0, 1)
 		if msg.Content != "" {
 			parts = append(parts, &genai.Part{Text: msg.Content})
@@ -341,10 +358,7 @@ func toContents(messages []models.Message) []*genai.Content {
 			// Keep the turn even when empty, so role alternation is preserved.
 			parts = append(parts, &genai.Part{Text: msg.Content})
 		}
-		contents = append(contents, &genai.Content{
-			Role:  string(msg.Role),
-			Parts: parts,
-		})
+		contents = append(contents, &genai.Content{Role: genai.RoleUser, Parts: parts})
 	}
 	return contents
 }
@@ -444,7 +458,9 @@ func parseSchemaType(typeStr string) genai.Type {
 	switch strings.ToLower(typeStr) {
 	case "string":
 		return genai.TypeString
-	case "number", "integer":
+	case "integer":
+		return genai.TypeInteger
+	case "number":
 		return genai.TypeNumber
 	case "boolean":
 		return genai.TypeBoolean
