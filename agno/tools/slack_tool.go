@@ -459,13 +459,15 @@ func (t *SlackTool) uploadFile(ctx context.Context, args map[string]interface{})
 		filename = val
 	}
 
-	params := slack.FileUploadParameters{
-		Channels: []string{channels},
+	params := slack.UploadFileParameters{
+		Channel:  channels,
 		Content:  content,
+		FileSize: len(content),
 		Filename: filename,
+		Title:    filename,
 	}
 
-	if title, ok := args["title"].(string); ok {
+	if title, ok := args["title"].(string); ok && title != "" {
 		params.Title = title
 	}
 
@@ -478,12 +480,20 @@ func (t *SlackTool) uploadFile(ctx context.Context, args map[string]interface{})
 		return "", fmt.Errorf("failed to upload file: %w", err)
 	}
 
+	// The upload answers only with the file ID. The URL needs a second call, which
+	// requires the files:read scope; the file is already sent, so a failure here
+	// only leaves the URL empty.
+	var fileURL string
+	if info, _, _, err := t.client.GetFileInfoContext(ctx, file.ID, 0, 0); err == nil {
+		fileURL = info.URLPrivate
+	}
+
 	result := map[string]interface{}{
 		"success": true,
 		"file": map[string]interface{}{
 			"id":   file.ID,
-			"name": file.Name,
-			"url":  file.URLPrivate,
+			"name": filename,
+			"url":  fileURL,
 		},
 		"message": "File uploaded successfully",
 	}
@@ -1002,13 +1012,13 @@ func (t *SlackTool) getReactions(ctx context.Context, args map[string]interface{
 		Timestamp: timestamp,
 	}
 
-	reactions, err := t.client.GetReactionsContext(ctx, ref, slack.GetReactionsParameters{})
+	item, err := t.client.GetReactionsContext(ctx, ref, slack.GetReactionsParameters{})
 	if err != nil {
 		return "", fmt.Errorf("failed to get reactions: %w", err)
 	}
 
 	var reactionList []map[string]interface{}
-	for _, reaction := range reactions {
+	for _, reaction := range item.Reactions {
 		reactionList = append(reactionList, map[string]interface{}{
 			"name":  reaction.Name,
 			"count": reaction.Count,

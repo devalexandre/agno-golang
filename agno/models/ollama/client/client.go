@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/devalexandre/agno-golang/agno/models"
@@ -451,11 +453,13 @@ func (c *Client) prepareTools(toolsCall []toolkit.Tool) ([]api.Tool, map[string]
 				requiredFields = req
 			}
 
-			// Build properties map for Ollama
-			ollamaProps := make(map[string]api.ToolProperty)
+			// Build properties map for Ollama,
+			// in a fixed order: ToolPropertiesMap keeps insertion order, and a request
+			// that changes on every call defeats the server's prompt cache.
+			ollamaProps := api.NewToolPropertiesMap()
 
-			for propName, propValue := range propsMap {
-				propObj, ok := propValue.(map[string]interface{})
+			for _, propName := range slices.Sorted(maps.Keys(propsMap)) {
+				propObj, ok := propsMap[propName].(map[string]interface{})
 				if !ok {
 					fmt.Printf("⚠️ Property '%s' is not a map[string]interface{}\n", propName)
 					continue
@@ -476,11 +480,11 @@ func (c *Client) prepareTools(toolsCall []toolkit.Tool) ([]api.Tool, map[string]
 					enumVals = e
 				}
 
-				ollamaProps[propName] = api.ToolProperty{
+				ollamaProps.Set(propName, api.ToolProperty{
 					Type:        api.PropertyType([]string{typeStr}),
 					Description: description,
 					Enum:        enumVals,
-				}
+				})
 			}
 
 			// Define parameters in the format expected by Ollama
