@@ -155,27 +155,33 @@ func serve(ctx context.Context) error {
 	}
 	s := sdk.NewServer(&sdk.Implementation{Name: "hotel", Version: "1.0.0"}, nil)
 	sdk.AddTool(s, &sdk.Tool{Name: "book_room", Description: "Book a hotel room in a city. Asks the user for the details."},
-		func(ctx context.Context, req *sdk.CallToolRequest, in input) (*sdk.CallToolResult, any, error) {
-			res, err := req.Session.Elicit(ctx, &sdk.ElicitParams{
-				Message: "Details of the booking in " + in.City,
-				RequestedSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"guests":    map[string]any{"type": "integer", "title": "Guests", "minimum": 1, "maximum": 4},
-						"room":      map[string]any{"type": "string", "title": "Room", "enum": []any{"std", "lux"}, "enumNames": []any{"Standard", "Luxury"}},
-						"breakfast": map[string]any{"type": "boolean", "title": "Breakfast", "default": false},
-					},
-					"required": []any{"guests", "room"},
-				},
-			})
-			if err != nil {
-				return nil, nil, err
+		func(_ context.Context, req *sdk.CallToolRequest, in input) (*sdk.CallToolResult, any, error) {
+			// The first call returns the question; the client asks the user and
+			// calls again with the answer. Older clients are asked by the SDK.
+			answer, ok := req.Params.InputResponses["details"].(*sdk.ElicitResult)
+			if !ok {
+				return &sdk.CallToolResult{InputRequests: sdk.InputRequestMap{"details": bookingForm(in.City)}}, nil, nil
 			}
 			text := "Nothing was booked: the user did not confirm."
-			if res.Action == "accept" {
-				text = fmt.Sprintf("Booked in %s: %v guests, room %v, breakfast %v.", in.City, res.Content["guests"], res.Content["room"], res.Content["breakfast"])
+			if answer.Action == "accept" {
+				text = fmt.Sprintf("Booked in %s: %v guests, room %v, breakfast %v.", in.City, answer.Content["guests"], answer.Content["room"], answer.Content["breakfast"])
 			}
 			return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: text}}}, nil, nil
 		})
 	return s.Run(ctx, &sdk.StdioTransport{})
+}
+
+func bookingForm(city string) *sdk.ElicitParams {
+	return &sdk.ElicitParams{
+		Message: "Details of the booking in " + city,
+		RequestedSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"guests":    map[string]any{"type": "integer", "title": "Guests", "minimum": 1, "maximum": 4},
+				"room":      map[string]any{"type": "string", "title": "Room", "enum": []any{"std", "lux"}, "enumNames": []any{"Standard", "Luxury"}},
+				"breakfast": map[string]any{"type": "boolean", "title": "Breakfast", "default": false},
+			},
+			"required": []any{"guests", "room"},
+		},
+	}
 }
