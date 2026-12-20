@@ -2,6 +2,8 @@ module github.com/devalexandre/agno-golang
 
 go 1.26.0
 
+retract v0.4.0 // Tagged on an old commit, without the changes it announces. Use v0.4.1.
+
 toolchain go1.26.12
 
 require (
