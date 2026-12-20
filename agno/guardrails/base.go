@@ -344,6 +344,45 @@ func RunOutput(ctx context.Context, gs []Guardrail, output *Output) error {
 	return nil
 }
 
+// RunInputData is RunInput for callers that also have the original value of the
+// input: guardrails that cannot rewrite the content check data() instead of the
+// envelope. data is called for each of them, so it can reflect earlier rewrites.
+func RunInputData(ctx context.Context, gs []Guardrail, input *Input, data func() interface{}) error {
+	return runData(gs, func(g Guardrail) error {
+		if checker, ok := g.(InputChecker); ok {
+			return checker.CheckInput(ctx, input)
+		}
+		return g.Check(ctx, data())
+	})
+}
+
+// RunOutputData is the output counterpart of RunInputData.
+func RunOutputData(ctx context.Context, gs []Guardrail, output *Output, data func() interface{}) error {
+	return runData(gs, func(g Guardrail) error {
+		if checker, ok := g.(OutputChecker); ok {
+			return checker.CheckOutput(ctx, output)
+		}
+		return g.Check(ctx, data())
+	})
+}
+
+// runData applies check to every guardrail, looking inside chains so that their
+// members receive the same values as guardrails outside of one.
+func runData(gs []Guardrail, check func(Guardrail) error) error {
+	for _, g := range gs {
+		var err error
+		if chain, ok := g.(*Chain); ok {
+			err = runData(chain.Guardrails, check)
+		} else {
+			err = check(g)
+		}
+		if err != nil {
+			return decorate(g.GetName(), err)
+		}
+	}
+	return nil
+}
+
 // ===== TEXT EXTRACTION =====
 
 // textFieldNames are the struct fields and map keys inspected when extracting

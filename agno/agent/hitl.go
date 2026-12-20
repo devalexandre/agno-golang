@@ -1033,23 +1033,6 @@ func (a *Agent) resumeModelLoop(st *pausedRun, messages []models.Message) (model
 // completeHITLRun finishes a run that went through the HITL machinery:
 // storage, memory, history, output formatting, output guardrails and post-hooks.
 func (a *Agent) completeHITLRun(prompt, content string, messages []models.Message, model string, tes []*models.ToolExecution, reqs []*models.RunRequirement) (models.RunResponse, error) {
-	if a.db != nil {
-		if err := a.saveRun(prompt, content, messages); err != nil && a.debug {
-			fmt.Printf("Warning: Failed to save run: %v\n", err)
-		}
-	}
-	if a.memory != nil {
-		if err := a.processMemories(prompt, content); err != nil && a.debug {
-			fmt.Printf("Warning: Failed to process memories: %v\n", err)
-		}
-	}
-	if a.addHistoryToMessages {
-		a.appendHistory(
-			models.Message{Role: models.TypeUserRole, Content: prompt},
-			models.Message{Role: models.TypeAssistantRole, Content: content},
-		)
-	}
-
 	parsed, err := a.ApplyOutputFormatting(content)
 	if err != nil {
 		return models.RunResponse{}, err
@@ -1072,6 +1055,22 @@ func (a *Agent) completeHITLRun(prompt, content string, messages []models.Messag
 	}
 	if err := a.checkOutput(&resp); err != nil {
 		return models.RunResponse{}, err
+	}
+	if a.db != nil {
+		if err := a.saveRun(prompt, resp.TextContent, messages); err != nil && a.debug {
+			fmt.Printf("Warning: Failed to save run: %v\n", err)
+		}
+	}
+	if a.memory != nil {
+		if err := a.processMemories(prompt, resp.TextContent); err != nil && a.debug {
+			fmt.Printf("Warning: Failed to process memories: %v\n", err)
+		}
+	}
+	if a.addHistoryToMessages {
+		a.appendHistory(
+			models.Message{Role: models.TypeUserRole, Content: prompt},
+			models.Message{Role: models.TypeAssistantRole, Content: resp.TextContent},
+		)
 	}
 	return resp, nil
 }

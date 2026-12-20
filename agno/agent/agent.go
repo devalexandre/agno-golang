@@ -186,9 +186,12 @@ type AgentConfig struct {
 	ToolAfterHooks []func(ctx context.Context, toolName string, args map[string]interface{}, result interface{}) error
 
 	// --- Guardrails ---
-	// InputGuardrails validate input before processing
+	// InputGuardrails validate input before processing. Those implementing
+	// guardrails.InputChecker may rewrite it (e.g. PII masking); the model, the
+	// history and the memories only see the rewritten text.
 	InputGuardrails []Guardrail
-	// OutputGuardrails validate output before returning
+	// OutputGuardrails validate output before returning. Those implementing
+	// guardrails.OutputChecker may rewrite it. A rejected exchange is not stored.
 	OutputGuardrails []Guardrail
 	// ToolGuardrails validate tool calls
 	ToolGuardrails []Guardrail
@@ -1488,284 +1491,9 @@ func (a *Agent) unmarshalIntoSchema(jsonStr string) (interface{}, error) {
 	return result, nil
 }
 
-// RunWithOptions is the new method with full options support
+// RunWithOptions is equivalent to Run.
 func (a *Agent) RunWithOptions(input interface{}, opts ...interface{}) (models.RunResponse, error) {
-	options := applyRunOptions(opts)
-	return a.executeRun(nil, options, func(run *Agent) (models.RunResponse, error) {
-		return run.runWithOptions(input, options)
-	})
-}
-
-func (a *Agent) runWithOptions(input interface{}, options *RunOptions) (models.RunResponse, error) {
-
-	// Merge session state if provided
-	sessionState := make(map[string]interface{})
-	if options.SessionState != nil {
-		for k, v := range options.SessionState {
-			sessionState[k] = v
-		}
-	}
-
-	// Merge dependencies if provided
-	dependencies := make(map[string]interface{})
-	if options.Dependencies != nil {
-		for k, v := range options.Dependencies {
-			dependencies[k] = v
-		}
-	}
-
-	// Merge metadata if provided
-	metadata := make(map[string]interface{})
-	if options.Metadata != nil {
-		for k, v := range options.Metadata {
-			metadata[k] = v
-		}
-	}
-
-	// Add media to context if provided
-	if len(options.Audio) > 0 {
-		metadata["audio"] = options.Audio
-	}
-	if len(options.Images) > 0 {
-		metadata["images"] = options.Images
-	}
-	if len(options.Videos) > 0 {
-		metadata["videos"] = options.Videos
-	}
-	if len(options.Files) > 0 {
-		metadata["files"] = options.Files
-	}
-
-	// Apply knowledge filters if provided (for future use)
-	if options.KnowledgeFilters != nil {
-		// Store for potential future knowledge queries
-		metadata["knowledge_filters"] = options.KnowledgeFilters
-	}
-
-	// Determine number of retries
-	retries := 0
-	if options.Retries != nil {
-		retries = *options.Retries
-	}
-
-	var messages []models.Message
-
-	// Prepare input according to schema if configured
-	prompt, err := a.prepareInputWithSchema(input)
-	if err != nil {
-		return models.RunResponse{}, fmt.Errorf("failed to prepare input: %w", err)
-	}
-
-	if a.currentRun != nil {
-		a.currentRun.prompt = prompt
-	}
-
-	// Add system message and history normally
-	baseMessages := a.prepareMessages(prompt, options.KnowledgeFilters)
-	messages = append(messages, baseMessages...)
-
-	// Attach run media to the user message so it reaches the model
-	messages = attachRunMedia(messages, options.Images, options.Audio, options.Videos, options.Files)
-
-	// Add session state to context if requested
-	if options.AddSessionStateToContext != nil && *options.AddSessionStateToContext && len(sessionState) > 0 {
-		stateJSON, _ := json.Marshal(sessionState)
-		messages = append([]models.Message{{
-			Role:    models.TypeSystemRole,
-			Content: fmt.Sprintf("Session State: %s", string(stateJSON)),
-		}}, messages...)
-	}
-
-	// Add dependencies to context if requested
-	if options.AddDependenciesToContext != nil && *options.AddDependenciesToContext && len(dependencies) > 0 {
-		depsJSON, _ := json.Marshal(dependencies)
-		messages = append([]models.Message{{
-			Role:    models.TypeSystemRole,
-			Content: fmt.Sprintf("Dependencies: %s", string(depsJSON)),
-		}}, messages...)
-	}
-
-	// Reasoning: if not using agent mode, use simple reasoning
-	if a.reasoning && a.reasoningModel != nil {
-		// use default reasoning agent
-		if a.reasoningAgent == nil {
-			reasoningAgent := NewReasoningAgent(a.ctx, a.reasoningModel, a.tools, a.reasoningMinSteps, a.reasoningMaxSteps)
-			// Use the reasoning agent directly without assigning to interface
-			reasoningSteps, err := reasoningAgent.Reason(prompt)
-			if err == nil && len(reasoningSteps) > 0 {
-				var allStepsMsg string
-				for _, step := range reasoningSteps {
-					stepMsg := ""
-					if step.Title != "" {
-						stepMsg += "**" + step.Title + "**\n"
-					}
-					if step.Reasoning != "" {
-						stepMsg += step.Reasoning + "\n"
-					}
-					if step.Action != "" {
-						stepMsg += "Action: " + step.Action + "\n"
-					}
-					if step.Result != "" {
-						stepMsg += "Result: " + step.Result + "\n"
-					}
-					allStepsMsg += stepMsg + "\n"
-				}
-				messages = append(messages, models.Message{
-					Role:    "assistant",
-					Content: allStepsMsg,
-				})
-			}
-		} else {
-			// Use existing reasoning agent
-			reasoningInterface, ok := a.reasoningAgent.(interface {
-				Reason(prompt string) ([]models.ReasoningStep, error)
-			})
-			if ok {
-				reasoningSteps, err := reasoningInterface.Reason(prompt)
-				if err == nil && len(reasoningSteps) > 0 {
-					var allStepsMsg string
-					for _, step := range reasoningSteps {
-						stepMsg := ""
-						if step.Title != "" {
-							stepMsg += "**" + step.Title + "**\n"
-						}
-						if step.Reasoning != "" {
-							stepMsg += step.Reasoning + "\n"
-						}
-						if step.Action != "" {
-							stepMsg += "Action: " + step.Action + "\n"
-						}
-						if step.Result != "" {
-							stepMsg += "Result: " + step.Result + "\n"
-						}
-						allStepsMsg += stepMsg + "\n"
-					}
-					messages = append(messages, models.Message{
-						Role:    "assistant",
-						Content: allStepsMsg,
-					})
-				}
-			}
-		}
-	}
-
-	// Retry logic
-	var resp *models.MessageResponse
-	var lastErr error
-
-	hitlRec := a.beginHITL()
-	defer a.endHITL(hitlRec)
-	for attempt := 0; attempt <= retries; attempt++ {
-		if a.debug && attempt > 0 {
-			fmt.Printf("Retry attempt %d/%d\n", attempt, retries)
-		}
-
-		hitlRec.resetForRetry()
-		resp, lastErr = a.model.Invoke(hitlRec.ctx, messages, models.WithTools(a.tools))
-		if lastErr == nil || hitlRec.interrupted() {
-			break
-		}
-
-		if attempt < retries {
-			time.Sleep(time.Second * time.Duration(attempt+1))
-		}
-	}
-
-	if hitlRec.interrupted() {
-		return a.handleInterrupt(hitlRec, prompt, messages)
-	}
-	if lastErr != nil {
-		return models.RunResponse{}, lastErr
-	}
-
-	// Save run to storage if enabled
-	if a.db != nil {
-		if err := a.saveRun(prompt, resp.Content, messages); err != nil && a.debug {
-			fmt.Printf("Warning: Failed to save run: %v\n", err)
-		}
-	}
-
-	// Process memories if enabled
-	if a.memory != nil {
-		if err := a.processMemories(prompt, resp.Content); err != nil && a.debug {
-			fmt.Printf("Warning: Failed to process memories: %v\n", err)
-		}
-	}
-
-	// Last turn of the session (used for learning promotion on confirmations).
-	prevTurn := a.session.swapTurn(conversationTurn{userMsg: prompt, assistantMsg: resp.Content})
-
-	// Continuous learning: observe and optionally persist canonical learnings to the knowledge store.
-	if a.learningManager != nil && a.userID != "" {
-		if lm, ok := a.learningManager.(interface {
-			ObserveAndLearn(ctx context.Context, userID, userMsg, assistantMsg string, meta map[string]interface{}) error
-		}); ok {
-			meta := map[string]interface{}{
-				"session_id":             a.sessionID,
-				"previous_user_msg":      prevTurn.userMsg,
-				"previous_assistant_msg": prevTurn.assistantMsg,
-			}
-			if ids := a.retrievedLearnings(); len(ids) > 0 {
-				meta["learning_retrieved_ids"] = ids
-				meta["learning_used"] = true
-			}
-			if options.KnowledgeFilters != nil {
-				meta["knowledge_filters"] = options.KnowledgeFilters
-			}
-			if err := lm.ObserveAndLearn(a.ctx, a.userID, prompt, resp.Content, meta); err != nil {
-				log.Printf("Warning: Learning observe failed: %v", err)
-			}
-		}
-	}
-
-	// Update message history for next interaction
-	if a.addHistoryToMessages {
-		a.appendHistory(
-			models.Message{Role: models.TypeUserRole, Content: prompt},
-			models.Message{Role: models.TypeAssistantRole, Content: resp.Content, ToolCalls: resp.ToolCalls},
-		)
-	}
-
-	// Step 1: Parse response with ParserModel if configured
-	responseContent := resp.Content
-	if a.parserModel != nil {
-		parsed, err := a.parseResponseWithParserModel(resp.Content)
-		if err != nil {
-			log.Printf("Warning: ParserModel failed, using original response: %v", err)
-		} else {
-			responseContent = parsed
-		}
-	}
-
-	// Step 2: Parse output using ApplyOutputFormatting method
-	parsedContent, err := a.ApplyOutputFormatting(responseContent)
-	if err != nil {
-		return models.RunResponse{}, err
-	}
-
-	var outputContent interface{}
-	if parsedContent != resp.Content {
-		// Output was parsed/formatted
-		outputContent = parsedContent
-	}
-
-	return models.RunResponse{
-		TextContent:  resp.Content, // Original response from main model
-		ContentType:  "text",
-		Event:        "RunResponse",
-		ParsedOutput: parsedContent, // Deprecated: kept for backwards compatibility
-		Output:       outputContent, // Structured output (pointer to filled struct)
-		Messages: []models.Message{
-			{
-				Role:      models.Role(resp.Role),
-				Content:   resp.Content,
-				Thinking:  resp.Thinking,
-				ToolCalls: resp.ToolCalls,
-			},
-		},
-		Model:     resp.Model,
-		CreatedAt: time.Now().Unix(),
-	}, nil
+	return a.Run(input, opts...)
 }
 
 // Run executes the agent with the given input and options
@@ -1784,7 +1512,7 @@ func (a *Agent) Run(input interface{}, opts ...interface{}) (models.RunResponse,
 
 func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse, error) {
 
-	input, err := a.checkInput(input, options.Metadata)
+	prompt, err := a.checkInput(input, options.Metadata)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
@@ -1839,10 +1567,12 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 		retries = *options.Retries
 	}
 
-	// Prepare input according to schema if configured
-	prompt, err := a.prepareInputWithSchema(input)
-	if err != nil {
-		return models.RunResponse{}, fmt.Errorf("failed to prepare input: %w", err)
+	// Text input must match the schema too; other inputs were checked when
+	// checkInput rendered them.
+	if _, ok := input.(string); ok {
+		if _, err := a.prepareInputWithSchema(prompt); err != nil {
+			return models.RunResponse{}, fmt.Errorf("failed to prepare input: %w", err)
+		}
 	}
 
 	if a.currentRun != nil {
@@ -1981,7 +1711,9 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 	defer a.endHITL(hitlRec)
 
 	// Check if streaming is enabled
-	if options.Stream != nil && *options.Stream {
+	showStream := options.Stream != nil && *options.Stream
+	startedAt := time.Now()
+	if showStream && !a.holdsOutput() {
 		resp, lastErr = a.runWithStreaming(prompt, messages)
 	} else {
 		overflowRecovered := false
@@ -2174,67 +1906,7 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 		messages = append(messages, toolMessages...)
 	}
 
-	// Save run to storage if enabled
-	if a.db != nil {
-		if err := a.saveRun(prompt, resp.Content, messages); err != nil && a.debug {
-			fmt.Printf("Warning: Failed to save run: %v\n", err)
-		}
-	}
-
-	// Process memories if enabled
-	if a.memory != nil {
-		if err := a.processMemories(prompt, resp.Content); err != nil && a.debug {
-			fmt.Printf("Warning: Failed to process memories: %v\n", err)
-		}
-	}
-
-	// Last turn of the session (used for learning promotion on confirmations).
-	prevTurn := a.session.swapTurn(conversationTurn{userMsg: prompt, assistantMsg: resp.Content})
-
-	// Continuous learning: observe and optionally persist canonical learnings to the knowledge store.
-	if a.learningManager != nil && a.userID != "" {
-		if lm, ok := a.learningManager.(interface {
-			ObserveAndLearn(ctx context.Context, userID, userMsg, assistantMsg string, meta map[string]interface{}) error
-		}); ok {
-			meta := map[string]interface{}{
-				"session_id":             a.sessionID,
-				"previous_user_msg":      prevTurn.userMsg,
-				"previous_assistant_msg": prevTurn.assistantMsg,
-			}
-			if ids := a.retrievedLearnings(); len(ids) > 0 {
-				meta["learning_retrieved_ids"] = ids
-				meta["learning_used"] = true
-			}
-			if options.KnowledgeFilters != nil {
-				meta["knowledge_filters"] = options.KnowledgeFilters
-			}
-			if err := lm.ObserveAndLearn(a.ctx, a.userID, prompt, resp.Content, meta); err != nil {
-				log.Printf("Warning: Learning observe failed: %v", err)
-			}
-		}
-	}
-
-	// Update message history for next interaction
-	if a.addHistoryToMessages {
-		a.appendHistory(
-			models.Message{Role: models.TypeUserRole, Content: prompt},
-			models.Message{Role: models.TypeAssistantRole, Content: resp.Content, ToolCalls: resp.ToolCalls},
-		)
-	}
-
-	// Step 1: Parse response with ParserModel if configured
-	responseContent := resp.Content
-	if a.parserModel != nil {
-		parsed, err := a.parseResponseWithParserModel(resp.Content)
-		if err != nil {
-			log.Printf("Warning: ParserModel failed, using original response: %v", err)
-		} else {
-			responseContent = parsed
-		}
-	}
-
-	// Step 2: Parse output using ApplyOutputFormatting method
-	parsedContent, err := a.ApplyOutputFormatting(responseContent)
+	parsedContent, err := a.formatResponse(resp.Content)
 	if err != nil {
 		return models.RunResponse{}, err
 	}
@@ -2265,6 +1937,59 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 
 	if err := a.checkOutput(&runResponse); err != nil {
 		return models.RunResponse{}, err
+	}
+
+	if showStream && a.holdsOutput() {
+		utils.PromptPanel(prompt)
+		utils.ResponsePanel(runResponse.TextContent, nil, startedAt, true)
+	}
+
+	// Save run to storage if enabled
+	if a.db != nil {
+		if err := a.saveRun(prompt, runResponse.TextContent, messages); err != nil && a.debug {
+			fmt.Printf("Warning: Failed to save run: %v\n", err)
+		}
+	}
+
+	// Process memories if enabled
+	if a.memory != nil {
+		if err := a.processMemories(prompt, runResponse.TextContent); err != nil && a.debug {
+			fmt.Printf("Warning: Failed to process memories: %v\n", err)
+		}
+	}
+
+	// Last turn of the session (used for learning promotion on confirmations).
+	prevTurn := a.session.swapTurn(conversationTurn{userMsg: prompt, assistantMsg: runResponse.TextContent})
+
+	// Continuous learning: observe and optionally persist canonical learnings to the knowledge store.
+	if a.learningManager != nil && a.userID != "" {
+		if lm, ok := a.learningManager.(interface {
+			ObserveAndLearn(ctx context.Context, userID, userMsg, assistantMsg string, meta map[string]interface{}) error
+		}); ok {
+			meta := map[string]interface{}{
+				"session_id":             a.sessionID,
+				"previous_user_msg":      prevTurn.userMsg,
+				"previous_assistant_msg": prevTurn.assistantMsg,
+			}
+			if ids := a.retrievedLearnings(); len(ids) > 0 {
+				meta["learning_retrieved_ids"] = ids
+				meta["learning_used"] = true
+			}
+			if options.KnowledgeFilters != nil {
+				meta["knowledge_filters"] = options.KnowledgeFilters
+			}
+			if err := lm.ObserveAndLearn(a.ctx, a.userID, prompt, runResponse.TextContent, meta); err != nil {
+				log.Printf("Warning: Learning observe failed: %v", err)
+			}
+		}
+	}
+
+	// Update message history for next interaction
+	if a.addHistoryToMessages {
+		a.appendHistory(
+			models.Message{Role: models.TypeUserRole, Content: prompt},
+			models.Message{Role: models.TypeAssistantRole, Content: runResponse.TextContent, ToolCalls: resp.ToolCalls},
+		)
 	}
 
 	return runResponse, nil

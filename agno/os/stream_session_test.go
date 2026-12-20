@@ -161,3 +161,22 @@ func TestStreamedRunsApplyGuardrails(t *testing.T) {
 	assert.Equal(t, "RunError", ev.Name)
 	assert.NotContains(t, body, "the code is", "a rejected answer must not reach the client")
 }
+
+// Masked data must not reach the client in any event.
+func TestStreamedRunsMaskPII(t *testing.T) {
+	var asked string
+	pii := guardrails.NewPIIDetectionGuardrail(guardrails.WithPIIMode(guardrails.PIIModeRedact))
+	_, r := streamOS(t, agent.AgentConfig{
+		Model: streamFuncModel{fn: func(_ context.Context, msgs []models.Message) (string, error) {
+			asked = msgs[len(msgs)-1].Content
+			return "write to mary@example.com", nil
+		}},
+		InputGuardrails: []agent.Guardrail{pii}, OutputGuardrails: []agent.Guardrail{pii},
+	})
+	w := doJSON(r, "POST", "/agents/streamer/runs", map[string]interface{}{"message": "I am john@example.com"})
+	assert.Equal(t, "RunCompleted", lastEvent(t, w).Name)
+	assert.Contains(t, asked, "[REDACTED_EMAIL]")
+	assert.NotContains(t, asked, "john@example.com")
+	assert.Contains(t, w.Body.String(), "write to [REDACTED_EMAIL]")
+	assert.NotContains(t, w.Body.String(), "mary@example.com")
+}
