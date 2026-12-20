@@ -13,6 +13,7 @@ import (
 	"github.com/devalexandre/agno-golang/agno/models/internlm"
 	"github.com/devalexandre/agno-golang/agno/models/langdb"
 	llamacpp "github.com/devalexandre/agno-golang/agno/models/llama_cpp"
+	"github.com/devalexandre/agno-golang/agno/models/llamafile"
 	"github.com/devalexandre/agno-golang/agno/models/llmman"
 	"github.com/devalexandre/agno-golang/agno/models/lmstudio"
 	"github.com/devalexandre/agno-golang/agno/models/minimax"
@@ -59,6 +60,7 @@ func init() {
 		"internlm":         optionsCtor(internlm.NewInternLMChat),
 		"langdb":           optionsCtor(langdb.NewLangDBChat),
 		"llama-cpp":        optionsCtor(llamacpp.NewLlamaCppChat),
+		"llamafile":        optionsCtor(llamafile.NewLlamafileChat),
 		"llmman":           optionsCtor(llmman.NewLlmmanChat),
 		"lmstudio":         optionsCtor(lmstudio.NewLMStudioChat),
 		"minimax":          optionsCtor(minimax.NewMiniMaxChat),
