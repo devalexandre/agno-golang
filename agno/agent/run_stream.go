@@ -50,19 +50,35 @@ func (a *Agent) RunStream(prompt string, fn func([]byte) error) error {
 // returns a response with Status PAUSED and its Requirements; continue it with
 // ContinueRun. The paused state is kept in memory, and in the session DB when
 // the agent has a DB and a session ID.
+//
+// Hooks and guardrails run as in Run. With OutputGuardrails, fn receives the
+// text only after they approve the whole answer. Without them it is streamed
+// live, so a failing post-hook ends the run with an error after fn has already
+// received the text.
 func (a *Agent) RunStreamWithResponse(prompt string, fn func([]byte) error, opts ...interface{}) (models.RunResponse, error) {
 	options := applyRunOptions(opts)
 	return a.executeRun(nil, options, func(run *Agent) (models.RunResponse, error) {
-		return run.runStream(prompt, fn)
+		return run.runStream(prompt, fn, options)
 	})
 }
 
-func (a *Agent) runStream(prompt string, fn func([]byte) error) (models.RunResponse, error) {
+func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOptions) (models.RunResponse, error) {
+	input, err := a.checkInput(prompt, options.Metadata)
+	if err != nil {
+		return models.RunResponse{}, err
+	}
+	if text, ok := input.(string); ok {
+		prompt = text
+	}
 	if a.currentRun != nil {
 		a.currentRun.prompt = prompt
 	}
 
 	messages := a.prepareMessages(prompt, nil)
+
+	// Output guardrails must approve the text before anyone sees it.
+	holdOutput := len(a.outputGuardrails) > 0
+	var held [][]byte
 
 	var fullResponse strings.Builder
 	callOpts := []models.Option{
@@ -70,6 +86,10 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error) (models.RunRespo
 		models.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
 			fullResponse.Write(chunk)
 			if fn == nil {
+				return nil
+			}
+			if holdOutput {
+				held = append(held, append([]byte(nil), chunk...))
 				return nil
 			}
 			return fn(chunk)
@@ -83,7 +103,7 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error) (models.RunRespo
 	hitlRec := a.beginHITL()
 	defer a.endHITL(hitlRec)
 
-	err := a.model.InvokeStream(hitlRec.ctx, messages, callOpts...)
+	err = a.model.InvokeStream(hitlRec.ctx, messages, callOpts...)
 	if hitlRec.interrupted() {
 		return a.handleInterrupt(hitlRec, prompt, messages)
 	}
@@ -117,7 +137,7 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error) (models.RunRespo
 	executed := append([]*models.ToolExecution(nil), hitlRec.executed...)
 	hitlRec.mu.Unlock()
 
-	return models.RunResponse{
+	resp := models.RunResponse{
 		TextContent:    responseContent,
 		ContentType:    "text",
 		Event:          "RunResponse",
@@ -127,5 +147,14 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error) (models.RunRespo
 		Model:          a.model.GetID(),
 		ToolExecutions: executed,
 		CreatedAt:      time.Now().Unix(),
-	}, nil
+	}
+	if err := a.checkOutput(&resp); err != nil {
+		return models.RunResponse{}, err
+	}
+	for _, chunk := range held {
+		if err := fn(chunk); err != nil {
+			return models.RunResponse{}, err
+		}
+	}
+	return resp, nil
 }

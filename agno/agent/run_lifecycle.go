@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync/atomic"
 	"time"
@@ -166,4 +167,41 @@ func (a *Agent) retrievedLearnings() []string {
 		return nil
 	}
 	return a.currentRun.learningIDs
+}
+
+// checkInput runs the pre-hooks, the pre-run hooks (which may rewrite the
+// input) and the input guardrails. Every way of running the agent goes through
+// it before the model sees the input.
+func (a *Agent) checkInput(input interface{}, metadata map[string]interface{}) (interface{}, error) {
+	for i, hook := range a.preHooks {
+		if err := hook(a.ctx, input); err != nil {
+			return nil, fmt.Errorf("pre-hook %d failed: %w", i, err)
+		}
+	}
+	input, err := a.runPreRunHooks(input, metadata)
+	if err != nil {
+		return nil, err
+	}
+	if len(a.inputGuardrails) > 0 {
+		if err := RunGuardrails(a.ctx, a.inputGuardrails, input); err != nil {
+			return nil, fmt.Errorf("input validation failed: %w", err)
+		}
+	}
+	return input, nil
+}
+
+// checkOutput runs the output guardrails, the post-hooks and the post-run hooks
+// on the final response, which they may change.
+func (a *Agent) checkOutput(resp *models.RunResponse) error {
+	if len(a.outputGuardrails) > 0 {
+		if err := RunGuardrails(a.ctx, a.outputGuardrails, *resp); err != nil {
+			return fmt.Errorf("output validation failed: %w", err)
+		}
+	}
+	for i, hook := range a.postHooks {
+		if err := hook(a.ctx, resp); err != nil {
+			return fmt.Errorf("post-hook %d failed: %w", i, err)
+		}
+	}
+	return a.runPostRunHooks(resp)
 }

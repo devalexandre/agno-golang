@@ -1784,27 +1784,9 @@ func (a *Agent) Run(input interface{}, opts ...interface{}) (models.RunResponse,
 
 func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse, error) {
 
-	// Execute pre-hooks for validation and preprocessing
-	if len(a.preHooks) > 0 {
-		for i, hook := range a.preHooks {
-			if err := hook(a.ctx, input); err != nil {
-				return models.RunResponse{}, fmt.Errorf("pre-hook %d failed: %w", i, err)
-			}
-		}
-	}
-
-	// Execute pre-run hooks (Python pre_hooks semantics; may rewrite input)
-	if hooked, err := a.runPreRunHooks(input, options.Metadata); err != nil {
+	input, err := a.checkInput(input, options.Metadata)
+	if err != nil {
 		return models.RunResponse{}, err
-	} else {
-		input = hooked
-	}
-
-	// Execute input guardrails
-	if len(a.inputGuardrails) > 0 {
-		if err := RunGuardrails(a.ctx, a.inputGuardrails, input); err != nil {
-			return models.RunResponse{}, fmt.Errorf("input validation failed: %w", err)
-		}
 	}
 
 	// Merge session state if provided
@@ -2165,22 +2147,7 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 			CreatedAt: time.Now().Unix(),
 		}
 
-		// Execute output guardrails
-		if len(a.outputGuardrails) > 0 {
-			if err := RunGuardrails(a.ctx, a.outputGuardrails, runResponse); err != nil {
-				return models.RunResponse{}, fmt.Errorf("output validation failed: %w", err)
-			}
-		}
-
-		// Execute post-hooks
-		if len(a.postHooks) > 0 {
-			for i, hook := range a.postHooks {
-				if err := hook(a.ctx, &runResponse); err != nil {
-					return models.RunResponse{}, fmt.Errorf("post-hook %d failed: %w", i, err)
-				}
-			}
-		}
-		if err := a.runPostRunHooks(&runResponse); err != nil {
+		if err := a.checkOutput(&runResponse); err != nil {
 			return models.RunResponse{}, err
 		}
 
@@ -2296,22 +2263,7 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 		CreatedAt: time.Now().Unix(),
 	}
 
-	// Execute output guardrails
-	if len(a.outputGuardrails) > 0 {
-		if err := RunGuardrails(a.ctx, a.outputGuardrails, runResponse); err != nil {
-			return models.RunResponse{}, fmt.Errorf("output validation failed: %w", err)
-		}
-	}
-
-	// Execute post-hooks for validation and post-processing
-	if len(a.postHooks) > 0 {
-		for i, hook := range a.postHooks {
-			if err := hook(a.ctx, &runResponse); err != nil {
-				return models.RunResponse{}, fmt.Errorf("post-hook %d failed: %w", i, err)
-			}
-		}
-	}
-	if err := a.runPostRunHooks(&runResponse); err != nil {
+	if err := a.checkOutput(&runResponse); err != nil {
 		return models.RunResponse{}, err
 	}
 

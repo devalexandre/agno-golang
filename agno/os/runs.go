@@ -563,7 +563,11 @@ func (os *AgentOS) agentRunsHandler(c *gin.Context) {
 				// A paused run has not completed.
 				err = &agent.RunPausedError{Response: resp}
 			}
-			return full.String(), metricsMap(runCompletedMetrics(&resp, start)), err
+			content := full.String()
+			if err == nil {
+				content = resp.TextContent // post-hooks may have changed it
+			}
+			return content, metricsMap(runCompletedMetrics(&resp, start)), err
 		}
 		for _, o := range mediaOpts {
 			opts = append(opts, o)

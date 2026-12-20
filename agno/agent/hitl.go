@@ -1070,17 +1070,7 @@ func (a *Agent) completeHITLRun(prompt, content string, messages []models.Messag
 		ToolExecutions: tes,
 		CreatedAt:      time.Now().Unix(),
 	}
-	if len(a.outputGuardrails) > 0 {
-		if err := RunGuardrails(a.ctx, a.outputGuardrails, resp); err != nil {
-			return models.RunResponse{}, fmt.Errorf("output validation failed: %w", err)
-		}
-	}
-	for i, hook := range a.postHooks {
-		if err := hook(a.ctx, &resp); err != nil {
-			return models.RunResponse{}, fmt.Errorf("post-hook %d failed: %w", i, err)
-		}
-	}
-	if err := a.runPostRunHooks(&resp); err != nil {
+	if err := a.checkOutput(&resp); err != nil {
 		return models.RunResponse{}, err
 	}
 	return resp, nil
