@@ -1,6 +1,7 @@
 package toolkit
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
@@ -67,7 +68,8 @@ func (tk *Toolkit) ExcludeTools(names ...string) {
 
 // Register registers a method in the toolkit.
 // methodName = Function name
-// fn = Execution function
+// fn = Execution function: func([context.Context,] params) (result, error), where
+// params is the paramExample struct or a map[string]interface{}
 // paramExample = Example struct that represents the parameters for schema generation
 func (tk *Toolkit) Register(methodName, description string, receiver interface{}, fn interface{}, paramExample interface{}) {
 	if _, ok := tk.methods[methodName]; ok {
@@ -354,15 +356,12 @@ func (tk *Toolkit) Execute(methodName string, input json.RawMessage) (interface{
 		return nil, fmt.Errorf("Execute: failed to marshal corrected input: %w", err)
 	}
 
-	paramInstance := reflect.New(method.ParamType).Interface()
-	if err := json.Unmarshal(cleanJSON, paramInstance); err != nil {
-		return nil, fmt.Errorf("Execute: failed to unmarshal corrected input: %w", err)
+	fn := reflect.ValueOf(method.Function)
+	args, err := callArgs(fn.Type(), method.ParamType, cleanJSON)
+	if err != nil {
+		return nil, fmt.Errorf("Execute: method %s: %w", methodName, err)
 	}
-
-	args := []reflect.Value{
-		reflect.ValueOf(paramInstance).Elem(),
-	}
-	resultValues := reflect.ValueOf(method.Function).Call(args)
+	resultValues := fn.Call(args)
 
 	result := resultValues[0].Interface()
 	var errResult error
@@ -387,6 +386,48 @@ func (tk *Toolkit) Execute(methodName string, input json.RawMessage) (interface{
 	}
 
 	return result, errResult
+}
+
+var (
+	contextType = reflect.TypeFor[context.Context]()
+	errorType   = reflect.TypeFor[error]()
+	argsMapType = reflect.TypeFor[map[string]interface{}]()
+)
+
+// callArgs builds the arguments of a registered function. The function takes the
+// parameter struct or a map[string]interface{}, optionally after a
+// context.Context, and returns a result and an error. A map holds only the
+// fields the caller sent, so the function can tell a missing value from a zero.
+//
+// Execute receives no context, so the function gets context.Background().
+func callArgs(fnType, paramType reflect.Type, input json.RawMessage) ([]reflect.Value, error) {
+	unsupported := fmt.Errorf("unsupported function signature %s", fnType)
+	if fnType.IsVariadic() || fnType.NumOut() != 2 || fnType.Out(1) != errorType {
+		return nil, unsupported
+	}
+
+	var args []reflect.Value
+	next := 0
+	if fnType.NumIn() == 2 && fnType.In(0) == contextType {
+		args = append(args, reflect.ValueOf(context.Background()))
+		next = 1
+	}
+	if fnType.NumIn() != next+1 {
+		return nil, unsupported
+	}
+
+	target := paramType
+	if fnType.In(next) == argsMapType {
+		target = argsMapType
+	} else if !paramType.AssignableTo(fnType.In(next)) {
+		return nil, unsupported
+	}
+
+	param := reflect.New(target)
+	if err := json.Unmarshal(input, param.Interface()); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal corrected input: %w", err)
+	}
+	return append(args, param.Elem()), nil
 }
 
 // --- Schema Generation ---
