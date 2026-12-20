@@ -168,7 +168,9 @@ func (ls *LocalSkills) loadSkillFromFolder(folder string) (*Skill, error) {
 	}
 
 	var allowedTools []string
-	if at, ok := frontmatter["allowed-tools"].([]interface{}); ok {
+	if at, ok := frontmatter["allowed-tools"].(string); ok {
+		allowedTools = strings.Fields(at)
+	} else if at, ok := frontmatter["allowed-tools"].([]interface{}); ok {
 		for _, t := range at {
 			if s, ok := t.(string); ok {
 				allowedTools = append(allowedTools, s)

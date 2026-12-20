@@ -25,4 +25,8 @@ type Skill struct {
 	Compatibility string
 	// AllowedTools is an optional list of tools this skill is allowed to use.
 	AllowedTools []string
+	// Remote is set when the skill is not on the local disk. SourcePath and
+	// Instructions are then empty, files are read through it, and Scripts and
+	// References hold full paths inside the skill ("scripts/run.py").
+	Remote RemoteSource
 }

@@ -3,8 +3,7 @@ name: slack
 description: "Send messages, react, manage pins, and interact with Slack channels and DMs via the Slack API."
 metadata:
   version: "1.0.0"
-  requires:
-    env: ["SLACK_BOT_TOKEN"]
+  requires-env: "SLACK_BOT_TOKEN"
 ---
 
 # Slack Skill

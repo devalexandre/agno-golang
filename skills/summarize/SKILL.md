@@ -3,8 +3,7 @@ name: summarize
 description: "Summarize or extract text from URLs, articles, PDFs, and YouTube videos. Use when asked to summarize a link or transcribe a video."
 metadata:
   version: "1.0.0"
-  requires:
-    bins: ["curl"]
+  requires-bins: "curl"
 ---
 
 # Summarize Skill

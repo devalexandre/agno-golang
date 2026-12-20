@@ -3,8 +3,7 @@ name: discord
 description: "Send messages, react, manage threads/pins, run polls, and moderate Discord channels via the Discord API."
 metadata:
   version: "1.0.0"
-  requires:
-    env: ["DISCORD_BOT_TOKEN"]
+  requires-env: "DISCORD_BOT_TOKEN"
 ---
 
 # Discord Skill

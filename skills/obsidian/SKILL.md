@@ -3,8 +3,7 @@ name: obsidian
 description: "Work with Obsidian vaults (plain Markdown notes). Search, create, move, and edit notes."
 metadata:
   version: "1.0.0"
-  requires:
-    bins: ["obsidian-cli"]
+  requires-bins: "obsidian-cli"
 ---
 
 # Obsidian Skill

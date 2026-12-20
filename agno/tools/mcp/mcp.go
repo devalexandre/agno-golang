@@ -13,18 +13,20 @@ import (
 	"sync"
 
 	"github.com/devalexandre/agno-golang/agno/tools/toolkit"
+	"github.com/modelcontextprotocol/go-sdk/extensions/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // MCPTool implementa a interface Tool usando apenas ClientSession
 // Descobre ferramentas dinamicamente e as expõe através da interface Tool
 type MCPTool struct {
-	name    string
-	command string
-	session *mcp.ClientSession
-	client  *mcp.Client
-	logger  *slog.Logger
-	mu      sync.RWMutex
+	name      string
+	command   string
+	transport mcp.Transport // usado no lugar de command quando definido
+	session   *mcp.ClientSession
+	client    *mcp.Client
+	logger    *slog.Logger
+	mu        sync.RWMutex
 
 	// Cache das ferramentas MCP descobertas dinamicamente
 	tools   map[string]*mcp.Tool
@@ -50,6 +52,22 @@ func NewMCPTool(name, command string) (*MCPTool, error) {
 	}, nil
 }
 
+// NewMCPToolWithTransport cria uma MCPTool sobre qualquer transporte do SDK. Para
+// um servidor HTTP, como o do AgentOS:
+//
+//	mcp.NewMCPToolWithTransport("docs", &sdk.StreamableClientTransport{Endpoint: "http://localhost:7777/mcp"})
+func NewMCPToolWithTransport(name string, transport mcp.Transport) (*MCPTool, error) {
+	if transport == nil {
+		return nil, errors.New("transport cannot be nil")
+	}
+	m, err := NewMCPTool(name, "transport")
+	if err != nil {
+		return nil, err
+	}
+	m.command, m.transport = "", transport
+	return m, nil
+}
+
 // Connect conecta ao servidor MCP e descobre as ferramentas
 func (m *MCPTool) Connect(ctx context.Context) error {
 	m.mu.Lock()
@@ -61,12 +79,17 @@ func (m *MCPTool) Connect(ctx context.Context) error {
 		Version: "1.0.0",
 	}, nil)
 
-	// Preparar comando
-	parts := strings.Fields(m.command)
-	cmd := exec.Command(parts[0], parts[1:]...)
+	// Os métodos da extensão Skills precisam ser registrados antes da conexão
+	if err := skills.AddMethods(m.client); err != nil {
+		return fmt.Errorf("failed to enable MCP skills: %w", err)
+	}
 
-	// Conectar usando CommandTransport
-	transport := &mcp.CommandTransport{Command: cmd}
+	transport := m.transport
+	if transport == nil {
+		// Preparar comando e conectar usando CommandTransport
+		parts := strings.Fields(m.command)
+		transport = &mcp.CommandTransport{Command: exec.Command(parts[0], parts[1:]...)}
+	}
 	session, err := m.client.Connect(ctx, transport, nil)
 	if err != nil {
 		return fmt.Errorf("failed to connect to MCP: %w", err)
@@ -77,6 +100,10 @@ func (m *MCPTool) Connect(ctx context.Context) error {
 	// Descobrir ferramentas disponíveis usando ClientSession.ListTools
 	toolsResult, err := m.session.ListTools(ctx, &mcp.ListToolsParams{})
 	if err != nil {
+		// Um servidor só de skills não declara ferramentas e pode recusar a lista
+		if init := session.InitializeResult(); init != nil && init.Capabilities != nil && init.Capabilities.Tools == nil {
+			return nil
+		}
 		return fmt.Errorf("failed to list tools: %w", err)
 	}
 
