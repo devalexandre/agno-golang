@@ -1,0 +1,38 @@
+# Run from the repository root:
+#   go run ./cmd/agno-eval lock --suite cookbook/eval/rag/suite.yaml
+#   go run ./cmd/agno-eval run  --suite cookbook/eval/rag/suite.yaml --profile pr
+golden: cookbook/eval/rag/golden.yaml
+baseline: cookbook/eval/rag/baseline.json
+
+setup:
+  docs: cookbook/eval/rag/docs
+  # The keyword retriever searches the docs in memory. For a real index:
+  #   retriever: { type: qdrant, host: localhost, port: 6334, collection: handbook, search: hybrid }
+  #   embedder:  { provider: ollama, model: nomic-embed-text, dimensions: 768 }
+  retriever: { type: keyword }
+  # Answers come from a local model; a stronger one judges them.
+  generator: { provider: ollama, model: llama3.1:8b }
+  judge:     { provider: anthropic, model: claude-opus-5-5 }   # reads ANTHROPIC_API_KEY
+  # All local instead:
+  #   judge: { provider: ollama, model: llama3.1:8b }
+
+profiles:
+  # Every pull request: fast, no model calls.
+  pr:
+    tags: [smoke]
+    check_golden: true
+    retrieval:
+      k: 3
+      min:      { hit: 0.90, mrr: 0.70 }
+      max_drop: { hit: 0.02, mrr: 0.05 }
+
+  # Every night: all cases, plus answers judged by a model.
+  nightly:
+    check_golden: true
+    retrieval:
+      k: 3
+      min: { hit: 0.80, ndcg: 0.60 }
+    faithfulness:
+      min: { score: 0.80 }
+    correctness:
+      min: { avg_score: 7 }

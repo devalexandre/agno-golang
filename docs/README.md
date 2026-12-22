@@ -14,6 +14,7 @@ Agno-Golang is a powerful AI agent framework that provides native compatibility 
 - [🔍 Vector Database](vectordb/) - Vector storage and similarity search
 - [🧠 Embeddings](embedder/) - Text embedding generation
 - [🤖 Agents](agent/) - AI agent implementations
+- [📏 Evaluations](eval/) - Agent and RAG evals: retrieval metrics, faithfulness, golden set lock, CI suites
 - [�️ Tools](tools/) - Web operations, file system, math, and shell tools
 - [�📝 Examples](examples/) - Usage examples and demos
 

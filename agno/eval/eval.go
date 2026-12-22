@@ -1,12 +1,26 @@
 // Package eval provides evaluation utilities for agents and models.
 //
-// It ships three evaluations:
+// Agent evaluations:
 //   - AccuracyEval: runs an agent N times over an input and grades the output
 //     against an expected output using a model as judge (score 1..10).
 //   - PerformanceEval: measures latency and memory allocation of a function
 //     over N iterations, with optional warmup runs.
 //   - ReliabilityEval: asserts that the expected tool calls (and optionally
 //     their arguments) actually happened during a run.
+//
+// RAG evaluations, driven by a GoldenSet of questions and the chunks that
+// answer them:
+//   - RetrievalEval: hit@k, recall@k, MRR and NDCG@k of a Retriever, with no
+//     model involved.
+//   - FaithfulnessEval: a judge splits the generated answer into claims and
+//     checks each against the retrieved chunks.
+//   - LockGolden and CheckGolden: fingerprint the cited chunks in
+//     golden.lock and report the ones that changed, moved or disappeared.
+//   - Suite: runs a profile of suite.yaml against min and max_drop limits and
+//     the last passed run, and returns a CI exit code. The agno-eval command
+//     (cmd/agno-eval) runs suites from the command line.
+//
+// See docs/eval/README.md.
 package eval
 
 import (
@@ -16,6 +30,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 
 	"github.com/devalexandre/agno-golang/agno/models"
@@ -169,4 +184,25 @@ func storeResultInFile(filePath, name, evalID string, evalType Type, result inte
 		return fmt.Errorf("failed to write evaluation result: %w", err)
 	}
 	return nil
+}
+
+// WithoutSampling wraps a judge or model so the evaluations' sampling
+// options (temperature, top_p) are not sent. Current Claude models,
+// Claude Opus 5.5 among them, reject sampling parameters with a 400; wrap
+// them before using them as judge or generator. Other options pass through.
+func WithoutSampling(j Judge) Judge { return samplingFree{j} }
+
+type samplingFree struct{ Judge }
+
+func (s samplingFree) Invoke(ctx context.Context, msgs []models.Message, opts ...models.Option) (*models.MessageResponse, error) {
+	kept := make([]models.Option, 0, len(opts))
+	for _, opt := range opts {
+		probe := &models.CallOptions{}
+		opt(probe)
+		probe.Temperature, probe.TopP = nil, nil
+		if !reflect.ValueOf(*probe).IsZero() {
+			kept = append(kept, opt)
+		}
+	}
+	return s.Judge.Invoke(ctx, msgs, kept...)
 }
