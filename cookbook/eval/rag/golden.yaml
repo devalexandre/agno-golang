@@ -1,0 +1,44 @@
+# Golden set: questions people ask and the chunks that answer them.
+# Chunk ids are "file#n", n counting the paragraphs of the file from 0.
+name: handbook
+k: 3
+cases:
+  - id: deploy-staging
+    query: how do I deploy the service to staging?
+    relevant:
+      - { id: "deploy.md#1", grade: 3 }
+    expected_answer: Run make deploy, which builds the image and publishes it to Cloud Run in staging.
+    tags: [smoke, deploy]
+
+  - id: deploy-rollback
+    query: how do I roll back a bad release?
+    relevant:
+      - { id: "deploy.md#3", grade: 3 }
+    expected_answer: Run make rollback VERSION=<tag>.
+    tags: [smoke, deploy]
+
+  - id: deploy-production
+    query: who deploys to production?
+    relevant:
+      - { id: "deploy.md#2", grade: 3 }
+      - { id: "deploy.md#1", grade: 1 }
+    tags: [deploy]
+
+  - id: discount-cap
+    query: what is the maximum discount per order?
+    relevant:
+      - { id: "billing.md#1", grade: 3 }
+    expected_answer: Discounts are capped at 10 percent per order; more needs finance approval.
+    tags: [smoke, billing]
+
+  - id: invoice-due
+    query: when are invoices due?
+    relevant:
+      - { id: "billing.md#2", grade: 3 }
+    tags: [billing]
+
+  - id: page-ack
+    query: how fast must a page be acknowledged?
+    relevant:
+      - { id: "oncall.md#2", grade: 3 }
+    tags: [smoke, oncall]

@@ -1,0 +1,166 @@
+{
+  "profile": "pr",
+  "passed": true,
+  "exit_code": 0,
+  "check": {
+    "entries": [
+      {
+        "chunk_id": "deploy.md#1",
+        "state": "ok",
+        "cases": [
+          "deploy-staging",
+          "deploy-production"
+        ]
+      },
+      {
+        "chunk_id": "deploy.md#3",
+        "state": "ok",
+        "cases": [
+          "deploy-rollback"
+        ]
+      },
+      {
+        "chunk_id": "deploy.md#2",
+        "state": "ok",
+        "cases": [
+          "deploy-production"
+        ]
+      },
+      {
+        "chunk_id": "billing.md#1",
+        "state": "ok",
+        "cases": [
+          "discount-cap"
+        ]
+      },
+      {
+        "chunk_id": "billing.md#2",
+        "state": "ok",
+        "cases": [
+          "invoice-due"
+        ]
+      },
+      {
+        "chunk_id": "oncall.md#2",
+        "state": "ok",
+        "cases": [
+          "page-ack"
+        ]
+      }
+    ]
+  },
+  "retrieval": {
+    "k": 3,
+    "cases": [
+      {
+        "id": "deploy-staging",
+        "query": "how do I deploy the service to staging?",
+        "retrieved": [
+          "deploy.md#1",
+          "deploy.md#0",
+          "billing.md#3"
+        ],
+        "hit": 1,
+        "recall": 1,
+        "rr": 1,
+        "ndcg": 1,
+        "first_rank": 1,
+        "latency_ms": 0.137
+      },
+      {
+        "id": "deploy-rollback",
+        "query": "how do I roll back a bad release?",
+        "retrieved": [
+          "deploy.md#2",
+          "deploy.md#3",
+          "billing.md#3"
+        ],
+        "hit": 1,
+        "recall": 1,
+        "rr": 0.5,
+        "ndcg": 0.6309297535714574,
+        "first_rank": 2,
+        "latency_ms": 0.132
+      },
+      {
+        "id": "discount-cap",
+        "query": "what is the maximum discount per order?",
+        "retrieved": [
+          "billing.md#1",
+          "deploy.md#2",
+          "deploy.md#1"
+        ],
+        "hit": 1,
+        "recall": 1,
+        "rr": 1,
+        "ndcg": 1,
+        "first_rank": 1,
+        "latency_ms": 0.137
+      },
+      {
+        "id": "page-ack",
+        "query": "how fast must a page be acknowledged?",
+        "retrieved": [
+          "oncall.md#2",
+          "deploy.md#2"
+        ],
+        "hit": 1,
+        "recall": 1,
+        "rr": 1,
+        "ndcg": 1,
+        "first_rank": 1,
+        "latency_ms": 0.135
+      }
+    ],
+    "hit_at_k": 1,
+    "recall_at_k": 1,
+    "mrr": 0.875,
+    "ndcg_at_k": 0.9077324383928643,
+    "misses": null,
+    "latency_stats": {
+      "count": 4,
+      "avg": 0.13525,
+      "min": 0.132,
+      "max": 0.137,
+      "std_dev": 0.0023629078131263063,
+      "median": 0.136,
+      "p95": 0.137
+    }
+  },
+  "gates": [
+    {
+      "eval": "retrieval",
+      "metric": "hit",
+      "value": 1,
+      "kind": "min",
+      "limit": 0.9,
+      "passed": true
+    },
+    {
+      "eval": "retrieval",
+      "metric": "hit",
+      "value": 0,
+      "kind": "max_drop",
+      "limit": 0.02,
+      "passed": true,
+      "note": "no baseline yet"
+    },
+    {
+      "eval": "retrieval",
+      "metric": "mrr",
+      "value": 0.875,
+      "kind": "min",
+      "limit": 0.7,
+      "passed": true
+    },
+    {
+      "eval": "retrieval",
+      "metric": "mrr",
+      "value": 0,
+      "kind": "max_drop",
+      "limit": 0.05,
+      "passed": true,
+      "note": "no baseline yet"
+    }
+  ]
+}
