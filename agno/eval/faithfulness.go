@@ -116,22 +116,27 @@ func (r *FaithfulnessResult) ComputeStats() {
 }
 
 // PrintSummary writes the score and every unsupported claim: that is where
-// hallucinations show up.
+// hallucinations show up. It is colored when w is a terminal (see UseColor).
 func (r *FaithfulnessResult) PrintSummary(w io.Writer) {
 	if w == nil {
 		w = os.Stdout
 	}
-	fmt.Fprintf(w, "Faithfulness: %d cases, score %.3f (%d of %d claims supported)\n", len(r.Cases)-len(r.Failed), r.Score, r.Supported, r.Claims)
+	r.printSummary(w, textStyle{color: UseColor(w)})
+}
+
+func (r *FaithfulnessResult) printSummary(w io.Writer, st textStyle) {
+	fmt.Fprintf(w, "%s %d cases, score %.3f (%d of %d claims supported)\n", st.bold("Faithfulness:"), len(r.Cases)-len(r.Failed), r.Score, r.Supported, r.Claims)
+	fmt.Fprintf(w, "  %-10s %.3f  %s\n", "score", r.Score, st.bar(r.Score))
 	for _, c := range r.Cases {
 		if c.Error != "" {
-			fmt.Fprintf(w, "  %s: failed, left out of the score: %s\n", c.ID, c.Error)
+			fmt.Fprintf(w, "  %s: failed, left out of the score: %s\n", st.red(c.ID), c.Error)
 			continue
 		}
 		bad := c.Unsupported()
 		if len(bad) == 0 {
 			continue
 		}
-		fmt.Fprintf(w, "  %s: %q\n", c.ID, c.Query)
+		fmt.Fprintf(w, "  %s: %q\n", st.bold(c.ID), c.Query)
 		for _, cl := range bad {
 			note := ""
 			switch {
@@ -140,7 +145,7 @@ func (r *FaithfulnessResult) PrintSummary(w io.Writer) {
 			case cl.NoChunk:
 				note = " (the judge called it supported but cited no chunk)"
 			}
-			fmt.Fprintf(w, "    unsupported: %s%s\n", cl.Text, note)
+			fmt.Fprintf(w, "    %s %s%s\n", st.red("unsupported:"), cl.Text, st.dim(note))
 		}
 	}
 }

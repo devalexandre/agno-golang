@@ -256,3 +256,17 @@ func TestComponents(t *testing.T) {
 		t.Error("a retrieval-only profile records the judge")
 	}
 }
+
+func TestColorFlag(t *testing.T) {
+	var buf bytes.Buffer
+	for mode, want := range map[string]bool{"": false, "auto": false, "always": true, "never": false} {
+		c := common{color: mode}
+		got, err := c.useColor(&buf)
+		if err != nil || got != want {
+			t.Errorf("--color %q = %v, %v; want %v", mode, got, err, want)
+		}
+	}
+	if _, err := (&common{color: "yes"}).useColor(&buf); err == nil {
+		t.Error("--color yes: want an error")
+	}
+}

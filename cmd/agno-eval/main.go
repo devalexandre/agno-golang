@@ -78,7 +78,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 // common are the flags every command takes.
 type common struct {
-	suite, golden, docs string
+	suite, golden, docs, color string
+}
+
+// useColor resolves --color: always, never, or auto (color when out is a
+// terminal and NO_COLOR is unset).
+func (c *common) useColor(out io.Writer) (bool, error) {
+	switch c.color {
+	case "", "auto":
+		return eval.UseColor(out), nil
+	case "always":
+		return true, nil
+	case "never":
+		return false, nil
+	}
+	return false, fmt.Errorf("--color must be auto, always or never, not %q", c.color)
 }
 
 func newFlags(name string, stderr io.Writer, c *common) *flag.FlagSet {
@@ -87,6 +101,7 @@ func newFlags(name string, stderr io.Writer, c *common) *flag.FlagSet {
 	fs.StringVar(&c.suite, "suite", "evals/suite.yaml", "suite file")
 	fs.StringVar(&c.golden, "golden", "", "golden set (default: the suite's golden)")
 	fs.StringVar(&c.docs, "docs", "", "directory of the documents (default: the suite's setup.docs)")
+	fs.StringVar(&c.color, "color", "auto", "color the report: auto, always or never")
 	return fs
 }
 
@@ -192,7 +207,11 @@ func cmdCheck(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 		}
 	}
 	if *jsonOut != "-" {
-		report.Print(stdout)
+		color, err := c.useColor(stdout)
+		if err != nil {
+			return 0, err
+		}
+		report.PrintColor(stdout, color)
 	}
 	if report.NeedsReview() {
 		return eval.ExitNeedsReview, nil
@@ -211,6 +230,10 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) (int, 
 	}
 	if *jsonOut == "-" && *mdOut == "-" {
 		return 0, errors.New("--json and --markdown cannot both write to standard output")
+	}
+	color, err := c.useColor(stdout)
+	if err != nil {
+		return 0, err
 	}
 	cfg, err := c.loadConfig(false)
 	if err != nil {
@@ -239,7 +262,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) (int, 
 		}
 	}
 	if *jsonOut != "-" && *mdOut != "-" {
-		res.Print(stdout)
+		res.PrintColor(stdout, color)
 	}
 	return res.ExitCode, nil
 }
