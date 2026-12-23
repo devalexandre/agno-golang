@@ -107,6 +107,13 @@ type ModelSetup struct {
 	Model      string `yaml:"model,omitempty"`
 	Host       string `yaml:"host,omitempty"`
 	Dimensions int    `yaml:"dimensions,omitempty"`
+	// NumCtx sets Ollama's context window for the generator and the judge.
+	// Ollama's default is small and it cuts longer prompts silently, so
+	// the judge would score an answer without seeing every chunk. Set it
+	// above the instructions plus k chunks plus the answer, such as 8192,
+	// but no larger than needed: a bigger window takes more memory, and a
+	// model that no longer fits in the GPU runs partly on the CPU.
+	NumCtx int `yaml:"num_ctx,omitempty"`
 }
 
 // GeneratorSetup is the model that answers from the retrieved chunks.
@@ -122,7 +129,12 @@ type Profile struct {
 	Tags []string `yaml:"tags,omitempty"`
 	// CheckGolden fails the run with ExitNeedsReview when the golden set
 	// needs review.
-	CheckGolden  bool           `yaml:"check_golden,omitempty"`
+	CheckGolden bool `yaml:"check_golden,omitempty"`
+	// MaxErrorRate is the share of cases of each evaluation that may fail
+	// after one retry, such as a judge timeout or broken JSON. Failed cases
+	// are reported and left out of the metrics. Above it the run fails
+	// with ExitError. Default DefaultSuiteMaxErrorRate.
+	MaxErrorRate *float64       `yaml:"max_error_rate,omitempty"`
 	Retrieval    *RetrievalGate `yaml:"retrieval,omitempty"`
 	Faithfulness *Gate          `yaml:"faithfulness,omitempty"`
 	Correctness  *Gate          `yaml:"correctness,omitempty"`
@@ -179,6 +191,9 @@ func (c *SuiteConfig) Validate() error {
 		errs = append(errs, errors.New("no profiles"))
 	}
 	for name, p := range c.Profiles {
+		if p.MaxErrorRate != nil && (*p.MaxErrorRate < 0 || *p.MaxErrorRate > 1) {
+			errs = append(errs, fmt.Errorf("profile %s: max_error_rate must be between 0 and 1", name))
+		}
 		if p.Retrieval == nil && p.Faithfulness == nil && p.Correctness == nil && !p.CheckGolden {
 			errs = append(errs, fmt.Errorf("profile %s: nothing to run", name))
 		}
@@ -231,6 +246,19 @@ type Suite struct {
 	Chunks ChunkSource
 	// Baseline is loaded from Config.Baseline when nil and the file exists.
 	Baseline *SuiteResult
+	// Components names what produced the scores, such as
+	// {"retriever": "qdrant:docs:hybrid", "judge": "anthropic:claude-opus-5-5"}.
+	// They are saved in the result, and max_drop does not compare with a
+	// baseline whose components differ: a new judge changes the scores
+	// without the pipeline getting worse. The CLI fills it from setup.
+	Components map[string]string
+}
+
+// Component keys each evaluation depends on.
+var evalComponents = map[string][]string{
+	"retrieval":    {"retriever", "embedder", "chunker"},
+	"faithfulness": {"retriever", "embedder", "chunker", "generator", "judge"},
+	"correctness":  {"retriever", "embedder", "chunker", "generator", "judge"},
 }
 
 // CorrectnessCase is the correctness score of one case, from AccuracyEval.
@@ -241,6 +269,9 @@ type CorrectnessCase struct {
 	Expected string `json:"expected"`
 	Score    int    `json:"score"`
 	Reason   string `json:"reason"`
+	// Error is set when generating or judging failed even after a retry.
+	// The case is left out of the average.
+	Error string `json:"error,omitempty"`
 }
 
 // CorrectnessResult is the correctness of the cases with an expected answer.
@@ -283,6 +314,9 @@ type SuiteResult struct {
 	Correctness  *CorrectnessResult  `json:"correctness,omitempty"`
 	Gates        []GateResult        `json:"gates"`
 	Baseline     *BaselineDiff       `json:"baseline,omitempty"`
+	// Components are Suite.Components, kept so a later run knows what
+	// this one measured.
+	Components map[string]string `json:"components,omitempty"`
 }
 
 // LoadSuiteResult reads a result written with --json, such as a baseline.
@@ -353,7 +387,11 @@ func (s *Suite) Run(ctx context.Context) (*SuiteResult, error) {
 		}
 	}
 
-	res := &SuiteResult{Profile: s.Profile, Gates: []GateResult{}}
+	res := &SuiteResult{Profile: s.Profile, Gates: []GateResult{}, Components: s.Components}
+	maxErrors := DefaultSuiteMaxErrorRate
+	if p.MaxErrorRate != nil {
+		maxErrors = *p.MaxErrorRate
+	}
 
 	if p.CheckGolden {
 		if s.Chunks == nil {
@@ -382,19 +420,21 @@ func (s *Suite) Run(ctx context.Context) (*SuiteResult, error) {
 		if s.Retriever == nil {
 			return nil, errors.New("eval: the profile runs retrieval, but the suite has no retriever")
 		}
-		r, err := (&RetrievalEval{Retriever: s.Retriever, Golden: golden, K: k, Tags: p.Tags}).Run(ctx)
+		r, err := (&RetrievalEval{Retriever: s.Retriever, Golden: golden, K: k, Tags: p.Tags, MaxErrorRate: maxErrors}).Run(ctx)
 		if err != nil {
 			return nil, err
 		}
 		res.Retrieval = r
 		hitsByCase = map[string][]Hit{}
 		for _, c := range r.Cases {
-			hitsByCase[c.ID] = c.Hits
+			if c.Error == "" {
+				hitsByCase[c.ID] = c.Hits
+			}
 		}
 	}
 
 	if p.Faithfulness != nil || p.Correctness != nil {
-		if err := s.runAnswers(ctx, p, cases, k, hitsByCase, res); err != nil {
+		if err := s.runAnswers(ctx, p, cases, k, hitsByCase, maxErrors, res); err != nil {
 			return nil, err
 		}
 	}
@@ -419,8 +459,10 @@ func (s *Suite) Run(ctx context.Context) (*SuiteResult, error) {
 }
 
 // runAnswers generates one answer per case, reusing the retrieval hits, and
-// judges faithfulness and correctness on the same answer.
-func (s *Suite) runAnswers(ctx context.Context, p Profile, cases []GoldenCase, k int, hitsByCase map[string][]Hit, res *SuiteResult) error {
+// judges faithfulness and correctness on the same answer. A case that still
+// fails after one retry is recorded with Error and left out of the scores,
+// until more than maxErrors of the cases failed.
+func (s *Suite) runAnswers(ctx context.Context, p Profile, cases []GoldenCase, k int, hitsByCase map[string][]Hit, maxErrors float64, res *SuiteResult) error {
 	switch {
 	case s.Retriever == nil:
 		return errors.New("eval: the profile judges answers, but the suite has no retriever")
@@ -435,56 +477,112 @@ func (s *Suite) runAnswers(ctx context.Context, p Profile, cases []GoldenCase, k
 	if p.Correctness != nil {
 		res.Correctness = &CorrectnessResult{}
 	}
+	var selected []GoldenCase
+	withAnswer := 0
 	for _, c := range cases {
 		if p.Faithfulness == nil && c.ExpectedAnswer == "" {
 			continue // nothing to judge
 		}
-		hits, ok := hitsByCase[c.ID]
-		var answer string
-		var err error
-		if ok {
-			answer, err = s.Generate(ctx, c.Query, hits)
-			if err == nil && strings.TrimSpace(answer) == "" {
-				err = errors.New("the generator returned an empty answer")
-			}
-			if err != nil {
-				return fmt.Errorf("eval: generating the answer for case %q failed: %w", c.ID, err)
-			}
-		} else if hits, answer, err = generateAnswer(ctx, s.Retriever, s.Generate, c, k); err != nil {
-			return err
+		selected = append(selected, c)
+		if c.ExpectedAnswer != "" {
+			withAnswer++
 		}
+	}
+	if p.Correctness != nil && withAnswer == 0 {
+		return errors.New("eval: the profile checks correctness, but no selected case has an expected_answer")
+	}
+	faithBudget := &errorBudget{eval: "faithfulness", rate: maxErrors, total: len(selected)}
+	correctBudget := &errorBudget{eval: "correctness", rate: maxErrors, total: withAnswer}
+
+	for _, c := range selected {
+		hits, reuse := hitsByCase[c.ID]
+		var answer string
+		genErr := retryOnce(ctx, func() error {
+			var err error
+			if reuse {
+				answer, err = s.Generate(ctx, c.Query, hits)
+				if err == nil && strings.TrimSpace(answer) == "" {
+					err = errors.New("the generator returned an empty answer")
+				}
+				if err != nil {
+					return fmt.Errorf("eval: generating the answer for case %q failed: %w", c.ID, err)
+				}
+				return nil
+			}
+			hits, answer, err = generateAnswer(ctx, s.Retriever, s.Generate, c, k)
+			return err
+		})
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
 		if p.Faithfulness != nil {
-			fc, err := JudgeFaithfulness(ctx, s.Judge, c, hits, answer)
+			fc, err := FaithfulnessCase{}, genErr
+			if err == nil {
+				err = retryOnce(ctx, func() (err error) {
+					fc, err = JudgeFaithfulness(ctx, s.Judge, c, hits, answer)
+					return err
+				})
+			}
 			if err != nil {
-				return err
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err := faithBudget.fail(err); err != nil {
+					return err
+				}
+				fc = FaithfulnessCase{ID: c.ID, Query: c.Query, Error: err.Error()}
 			}
 			res.Faithfulness.Cases = append(res.Faithfulness.Cases, fc)
 		}
+
 		if p.Correctness != nil && c.ExpectedAnswer != "" {
-			acc, err := (&AccuracyEval{Name: c.ID, Judge: s.Judge, Input: c.Query, ExpectedOutput: c.ExpectedAnswer}).RunWithOutput(ctx, answer)
-			if err != nil {
-				return fmt.Errorf("eval: judging the correctness of case %q failed: %w", c.ID, err)
+			cc := CorrectnessCase{ID: c.ID, Query: c.Query, Answer: answer, Expected: c.ExpectedAnswer}
+			err := genErr
+			if err == nil {
+				err = retryOnce(ctx, func() error {
+					acc, err := (&AccuracyEval{Name: c.ID, Judge: s.Judge, Input: c.Query, ExpectedOutput: c.ExpectedAnswer}).RunWithOutput(ctx, answer)
+					if err != nil {
+						return fmt.Errorf("eval: judging the correctness of case %q failed: %w", c.ID, err)
+					}
+					cc.Score, cc.Reason = acc.Results[0].Score, acc.Results[0].Reason
+					return nil
+				})
 			}
-			ev := acc.Results[0]
-			res.Correctness.Cases = append(res.Correctness.Cases, CorrectnessCase{
-				ID: c.ID, Query: c.Query, Answer: answer, Expected: c.ExpectedAnswer, Score: ev.Score, Reason: ev.Reason,
-			})
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err := correctBudget.fail(err); err != nil {
+					return err
+				}
+				cc.Error = err.Error()
+			}
+			res.Correctness.Cases = append(res.Correctness.Cases, cc)
 		}
 	}
 	if res.Faithfulness != nil {
 		res.Faithfulness.ComputeStats()
 	}
 	if res.Correctness != nil {
-		if len(res.Correctness.Cases) == 0 {
-			return errors.New("eval: the profile checks correctness, but no selected case has an expected_answer")
-		}
-		total := 0
-		for _, c := range res.Correctness.Cases {
-			total += c.Score
-		}
-		res.Correctness.AvgScore = float64(total) / float64(len(res.Correctness.Cases))
+		res.Correctness.computeAverage()
 	}
 	return nil
+}
+
+// computeAverage averages the scores of the cases that did not fail.
+func (r *CorrectnessResult) computeAverage() {
+	total, n := 0, 0
+	for _, c := range r.Cases {
+		if c.Error == "" {
+			total += c.Score
+			n++
+		}
+	}
+	r.AvgScore = 0
+	if n > 0 {
+		r.AvgScore = float64(total) / float64(n)
+	}
 }
 
 // caseScores returns, for each metric of an evaluation, the per-case values.
@@ -500,6 +598,9 @@ func caseScores(r *SuiteResult, eval string) map[string]map[string]float64 {
 	case "retrieval":
 		if r.Retrieval != nil {
 			for _, c := range r.Retrieval.Cases {
+				if c.Error != "" {
+					continue
+				}
 				add("hit", c.ID, c.Hit)
 				add("recall", c.ID, c.Recall)
 				add("mrr", c.ID, c.RR)
@@ -509,12 +610,18 @@ func caseScores(r *SuiteResult, eval string) map[string]map[string]float64 {
 	case "faithfulness":
 		if r.Faithfulness != nil {
 			for _, c := range r.Faithfulness.Cases {
+				if c.Error != "" {
+					continue
+				}
 				add("score", c.ID, c.Score)
 			}
 		}
 	case "correctness":
 		if r.Correctness != nil {
 			for _, c := range r.Correctness.Cases {
+				if c.Error != "" {
+					continue
+				}
 				add("avg_score", c.ID, float64(c.Score))
 			}
 		}
@@ -575,6 +682,8 @@ func gateResults(p Profile, res *SuiteResult, baseline *SuiteResult) ([]GateResu
 				g.Note = "no baseline yet"
 			case eg.name == "retrieval" && baseline.Retrieval != nil && res.Retrieval != nil && baseline.Retrieval.K != res.Retrieval.K:
 				g.Note = fmt.Sprintf("baseline used k=%d, this run k=%d: not compared", baseline.Retrieval.K, res.Retrieval.K)
+			case componentNote(eg.name, res.Components, baseline.Components) != "":
+				g.Note = componentNote(eg.name, res.Components, baseline.Components)
 			default:
 				base := caseScores(baseline, eg.name)[metric]
 				shared := sharedIDs(values, base)
@@ -597,6 +706,24 @@ func gateResults(p Profile, res *SuiteResult, baseline *SuiteResult) ([]GateResu
 		diff = baselineDiff(cur, base, sharedIDs(cur, base))
 	}
 	return gates, diff
+}
+
+// componentNote says which component of an evaluation differs from the
+// baseline, or "" when they match. A component either side did not record
+// is not compared, so baselines from before components were saved still
+// work.
+func componentNote(eval string, cur, base map[string]string) string {
+	var diffs []string
+	for _, key := range evalComponents[eval] {
+		a, b := cur[key], base[key]
+		if a != "" && b != "" && a != b {
+			diffs = append(diffs, fmt.Sprintf("%s %s, this run %s", key, b, a))
+		}
+	}
+	if len(diffs) == 0 {
+		return ""
+	}
+	return "baseline used " + strings.Join(diffs, "; ") + ": not compared"
 }
 
 func keys(m map[string]float64) []string {
@@ -634,6 +761,25 @@ func baselineDiff(cur, base map[string]float64, shared []string) *BaselineDiff {
 	sort.Strings(d.Added)
 	sort.Strings(d.Removed)
 	return d
+}
+
+// failedCases counts the cases of every evaluation that failed.
+func (r *SuiteResult) failedCases() int {
+	n := 0
+	if r.Retrieval != nil {
+		n += len(r.Retrieval.Failed)
+	}
+	if r.Faithfulness != nil {
+		n += len(r.Faithfulness.Failed)
+	}
+	if r.Correctness != nil {
+		for _, c := range r.Correctness.Cases {
+			if c.Error != "" {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // verdict is the one-line outcome.
@@ -674,7 +820,7 @@ func (r *SuiteResult) Print(w io.Writer) {
 		}
 	}
 	if b := r.Baseline; b != nil {
-		fmt.Fprintf(w, "\n  baseline: %d cases compared, %d new, %d gone\n", b.Shared, len(b.Added), len(b.Removed))
+		fmt.Fprintf(w, "\n  baseline: %d cases in common, %d new, %d gone\n", b.Shared, len(b.Added), len(b.Removed))
 	}
 	if r.Retrieval != nil {
 		fmt.Fprintln(w)
@@ -687,6 +833,10 @@ func (r *SuiteResult) Print(w io.Writer) {
 	if r.Correctness != nil {
 		fmt.Fprintf(w, "\nCorrectness: %d cases, average %.2f of 10\n", len(r.Correctness.Cases), r.Correctness.AvgScore)
 		for _, c := range r.Correctness.Cases {
+			if c.Error != "" {
+				fmt.Fprintf(w, "  %s failed, left out of the average: %s\n", c.ID, truncate(c.Error, 300))
+				continue
+			}
 			if c.Score < 7 {
 				fmt.Fprintf(w, "  %s scored %d: %s\n", c.ID, c.Score, truncate(c.Reason, 300))
 			}
@@ -733,10 +883,13 @@ func (r *SuiteResult) Markdown() string {
 			}
 		}
 	}
+	if n := r.failedCases(); n > 0 {
+		fmt.Fprintf(&b, "\n⚠️ %d cases failed after a retry and were left out of the metrics.\n", n)
+	}
 	if r.Retrieval != nil && len(r.Retrieval.Misses) > 0 {
 		fmt.Fprintf(&b, "\n<details><summary>%d missed cases</summary>\n\n", len(r.Retrieval.Misses))
 		for _, c := range r.Retrieval.Cases {
-			if c.Hit == 0 {
+			if c.Hit == 0 && c.Error == "" {
 				fmt.Fprintf(&b, "- `%s` %q returned %s\n", c.ID, c.Query, strings.Join(c.Retrieved, ", "))
 			}
 		}

@@ -20,15 +20,15 @@ import (
 // retrieval metrics, and optionally answers judged by a model.
 //
 //	go run ./cookbook/eval/rag                                  # retrieval only, no model needed
-//	go run ./cookbook/eval/rag -judge                           # answers and judge on Ollama
+//	go run ./cookbook/eval/rag -judge                           # qwen3.5:4b answers, qwen3.5:9b judges
 //	go run ./cookbook/eval/rag -judge -judge-provider anthropic # answers on Ollama, Claude Opus judges
 //
 // The same files run in CI through the CLI; see suite.yaml.
 func main() {
 	judge := flag.Bool("judge", false, "also generate answers and judge their faithfulness")
-	model := flag.String("model", "llama3.1:8b", "Ollama model that answers (and judges, with -judge-provider ollama)")
+	model := flag.String("model", "qwen3.5:4b", "Ollama model that answers")
 	judgeProvider := flag.String("judge-provider", "ollama", "ollama, or anthropic (reads ANTHROPIC_API_KEY)")
-	judgeModel := flag.String("judge-model", "claude-opus-5-5", "Claude model, with -judge-provider anthropic")
+	judgeModel := flag.String("judge-model", "", "judge model; default qwen3.5:9b on Ollama, claude-opus-5-5 on Anthropic. Use a stronger model than -model")
 	flag.Parse()
 	ctx := context.Background()
 
@@ -81,20 +81,35 @@ func main() {
 	}
 
 	// 5. Faithfulness: does every claim of the answer come from the chunks?
-	llm, err := ollama.NewOllamaChat(models.WithID(*model))
+	// num_ctx keeps Ollama from cutting long prompts silently.
+	numCtx := models.WithClientParams(map[string]interface{}{"num_ctx": 8192})
+	llm, err := ollama.NewOllamaChat(models.WithID(*model), numCtx)
 	if err != nil {
 		log.Fatal(err)
 	}
-	var judgeLLM eval.Judge = llm
-	if *judgeProvider == "anthropic" {
-		// A stronger model judges a smaller one. Claude models reject
-		// sampling parameters, so WithoutSampling drops the temperature
-		// the judge would send.
+	// A stronger model judges the one that answers.
+	var judgeLLM eval.Judge
+	switch *judgeProvider {
+	case "anthropic":
+		if *judgeModel == "" {
+			*judgeModel = "claude-opus-5-5"
+		}
 		claude, err := anthropic.NewAnthropic(models.WithID(*judgeModel))
 		if err != nil {
 			log.Fatal(err)
 		}
+		// Claude models reject sampling parameters; WithoutSampling drops
+		// the temperature the judge would send.
 		judgeLLM = eval.WithoutSampling(claude)
+	case "ollama":
+		if *judgeModel == "" {
+			*judgeModel = "qwen3.5:9b"
+		}
+		if judgeLLM, err = ollama.NewOllamaChat(models.WithID(*judgeModel), numCtx); err != nil {
+			log.Fatal(err)
+		}
+	default:
+		log.Fatalf("unknown -judge-provider %q: want ollama or anthropic", *judgeProvider)
 	}
 	fmt.Println()
 	faith := &eval.FaithfulnessEval{
@@ -104,6 +119,7 @@ func main() {
 		Judge:        judgeLLM,
 		Golden:       golden,
 		Tags:         []string{"smoke"},
+		MaxErrorRate: 0.25, // one of the four smoke cases may fail after a retry
 		PrintSummary: true,
 	}
 	if _, err := faith.Run(ctx); err != nil {

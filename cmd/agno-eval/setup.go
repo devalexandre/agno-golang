@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/devalexandre/agno-golang/agno/embedder"
 	"github.com/devalexandre/agno-golang/agno/eval"
@@ -28,17 +29,28 @@ func chunkSource(s *eval.SuiteSetup) (eval.ChunkSource, error) {
 	if st, err := os.Stat(s.Docs); err != nil || !st.IsDir() {
 		return nil, fmt.Errorf("docs %s is not a directory", s.Docs)
 	}
-	chunk := eval.SplitParagraphs
+	var opts []eval.DirOption
+	if len(s.Extensions) > 0 {
+		opts = append(opts, eval.WithExtensions(s.Extensions...))
+	}
 	if s.Chunker != nil && s.Chunker.Strategy != "" {
+		// The strategy names the chunks itself, the way the indexer does.
+		// chunk_ids "path#n" renames them; "agno" or empty keeps them.
+		switch s.ChunkIDs {
+		case "", "agno":
+		case "path#n":
+			opts = append(opts, eval.WithChunkID(func(p string, n int) string { return fmt.Sprintf("%s#%d", p, n) }))
+		default:
+			return nil, fmt.Errorf(`setup.chunk_ids is %q; want "path#n" or "agno"`, s.ChunkIDs)
+		}
 		strategy, err := chunking.NewStrategy(chunking.StrategyType(s.Chunker.Strategy), chunking.StrategyOptions{
 			ChunkSize: s.Chunker.Size, Overlap: s.Chunker.Overlap,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("setup.chunker: %w", err)
 		}
-		chunk = eval.ChunkerFromStrategy(strategy)
+		return eval.FromDirStrategy(s.Docs, strategy, opts...)
 	}
-	var opts []eval.DirOption
 	switch s.ChunkIDs {
 	case "", "path#n":
 	case "agno":
@@ -46,10 +58,7 @@ func chunkSource(s *eval.SuiteSetup) (eval.ChunkSource, error) {
 	default:
 		return nil, fmt.Errorf(`setup.chunk_ids is %q; want "path#n" or "agno"`, s.ChunkIDs)
 	}
-	if len(s.Extensions) > 0 {
-		opts = append(opts, eval.WithExtensions(s.Extensions...))
-	}
-	return eval.FromDir(s.Docs, chunk, opts...), nil
+	return eval.FromDir(s.Docs, eval.SplitParagraphs, opts...), nil
 }
 
 // retriever builds setup.retriever.
@@ -64,7 +73,7 @@ func retriever(s *eval.SuiteSetup) (eval.Retriever, error) {
 		if err != nil {
 			return nil, err
 		}
-		return keywordRetriever{src}, nil
+		return &keywordRetriever{src: src}, nil
 	case "qdrant":
 		if r.Collection == "" {
 			return nil, errors.New("setup.retriever: qdrant needs a collection")
@@ -93,16 +102,26 @@ func retriever(s *eval.SuiteSetup) (eval.Retriever, error) {
 	}
 }
 
-// keywordRetriever reads the chunks on first use, so commands that fail
-// earlier do not read the docs.
-type keywordRetriever struct{ src eval.ChunkSource }
+// keywordRetriever reads and indexes the chunks once, on first use, so
+// commands that fail earlier do not read the docs.
+type keywordRetriever struct {
+	src   eval.ChunkSource
+	once  sync.Once
+	index eval.Retriever
+	err   error
+}
 
-func (k keywordRetriever) Retrieve(ctx context.Context, q string, limit int) ([]eval.Hit, error) {
-	chunks, err := k.src.Chunks(ctx)
-	if err != nil {
-		return nil, err
+func (k *keywordRetriever) Retrieve(ctx context.Context, q string, limit int) ([]eval.Hit, error) {
+	k.once.Do(func() {
+		var chunks map[string]string
+		if chunks, k.err = k.src.Chunks(ctx); k.err == nil {
+			k.index = eval.KeywordRetriever(chunks)
+		}
+	})
+	if k.err != nil {
+		return nil, k.err
 	}
-	return eval.KeywordRetriever(chunks).Retrieve(ctx, q, limit)
+	return k.index.Retrieve(ctx, q, limit)
 }
 
 func buildEmbedder(m *eval.ModelSetup) (embedder.Embedder, error) {
@@ -140,8 +159,14 @@ func buildModel(name string, m *eval.ModelSetup) (eval.Judge, error) {
 	if m.Host != "" {
 		opts = append(opts, models.WithBaseURL(m.Host))
 	}
+	if m.NumCtx != 0 && m.Provider != "ollama" {
+		return nil, fmt.Errorf("setup.%s: num_ctx only applies to the ollama provider", name)
+	}
 	switch m.Provider {
 	case "ollama":
+		if m.NumCtx != 0 {
+			opts = append(opts, models.WithClientParams(map[string]interface{}{"num_ctx": m.NumCtx}))
+		}
 		return ollama.NewOllamaChat(opts...)
 	case "anthropic":
 		// Reads ANTHROPIC_API_KEY. Claude models reject sampling parameters,
@@ -170,7 +195,7 @@ func buildModel(name string, m *eval.ModelSetup) (eval.Judge, error) {
 
 // buildSuite builds only what the profile uses.
 func buildSuite(cfg *eval.SuiteConfig, name string, p eval.Profile) (*eval.Suite, error) {
-	s := &eval.Suite{Config: cfg, Profile: name}
+	s := &eval.Suite{Config: cfg, Profile: name, Components: components(cfg.Setup, p)}
 	var err error
 	if p.CheckGolden {
 		if s.Chunks, err = chunkSource(cfg.Setup); err != nil {
@@ -203,6 +228,47 @@ func buildSuite(cfg *eval.SuiteConfig, name string, p eval.Profile) (*eval.Suite
 		}
 	}
 	return s, nil
+}
+
+// components describes the setup the profile uses, so a baseline taken with
+// another judge, generator, chunker or index is not compared.
+func components(s *eval.SuiteSetup, p eval.Profile) map[string]string {
+	if s == nil {
+		return nil
+	}
+	out := map[string]string{}
+	if r := s.Retriever; r != nil {
+		switch r.Type {
+		case "qdrant":
+			out["retriever"] = fmt.Sprintf("qdrant:%s:%s", r.Collection, r.Search)
+		default:
+			out["retriever"] = r.Type
+		}
+		if r.Type == "qdrant" && s.Embedder != nil {
+			out["embedder"] = modelName(s.Embedder)
+		}
+	}
+	out["chunker"] = "paragraphs"
+	if c := s.Chunker; c != nil && c.Strategy != "" {
+		out["chunker"] = fmt.Sprintf("%s:%d:%d", c.Strategy, c.Size, c.Overlap)
+	}
+	if p.Faithfulness != nil || p.Correctness != nil {
+		if s.Generator != nil {
+			out["generator"] = modelName(&s.Generator.ModelSetup)
+		}
+		if s.Judge != nil {
+			out["judge"] = modelName(s.Judge)
+		}
+	}
+	return out
+}
+
+func modelName(m *eval.ModelSetup) string {
+	model := m.Model
+	if model == "" && m.Provider == "anthropic" {
+		model = DefaultAnthropicModel
+	}
+	return m.Provider + ":" + model
 }
 
 func writeJSON(path string, stdout io.Writer, v any) error {

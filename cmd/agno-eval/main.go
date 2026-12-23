@@ -305,14 +305,10 @@ func cmdNewCase(ctx context.Context, args []string, stdout, stderr io.Writer) (i
 	for i, h := range hits {
 		fmt.Fprintf(stdout, "%2d. %s  (score %.3f)\n    %s\n\n", i+1, h.ID, h.Score, preview(h.Content, 240))
 	}
-	fmt.Fprintf(stdout, "Paste into %s and keep the relevant chunks (grade 1-3, 3 = answers it fully):\n\n", cfg.Golden)
+	fmt.Fprintf(stdout, "Paste into %s, uncomment the chunks that answer the question and grade them\n(3 answers it fully, 2 mostly, 1 helps). Read each one: a chunk is relevant\nbecause it answers, not because the search returned it.\n\n", cfg.Golden)
 	fmt.Fprintf(stdout, "  - id: %s\n    query: %q\n    relevant:\n", slug(question), question)
-	for i, h := range hits {
-		prefix := "#"
-		if i == 0 {
-			prefix = ""
-		}
-		fmt.Fprintf(stdout, "      %s- { id: %q, grade: 3 }\n", prefix, h.ID)
+	for _, h := range hits {
+		fmt.Fprintf(stdout, "      # - { id: %q, grade: 3 }\n", h.ID)
 	}
 	fmt.Fprintf(stdout, "    # expected_answer: ...\n    tags: [smoke]\n\nThen run: agno-eval lock --suite %s\n", c.suite)
 	return eval.ExitPassed, nil

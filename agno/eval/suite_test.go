@@ -340,3 +340,72 @@ profiles:
 		t.Errorf("check without chunks = %v", err)
 	}
 }
+
+// One broken judgment in a nightly run is reported and left out; the run
+// only fails with an error when more than max_error_rate of the cases fail.
+func TestSuiteCaseErrorsWithinBudget(t *testing.T) {
+	f := newSuiteFixture(t, `golden: GOLDEN
+profiles:
+  nightly:
+    max_error_rate: 0.34
+    retrieval:
+      min: { hit: 0.5 }
+    faithfulness:
+      min: { score: 0.9 }
+`)
+	j := &countingJudge{bad: "what is the discount cap?"}
+	gen := func(ctx context.Context, q string, hits []Hit) (string, error) { return "answer: " + q, nil }
+	res := runSuite(t, f, "nightly", mapRetriever(goodSearch), func(s *Suite) { s.Generate = gen; s.Judge = j })
+	if res.ExitCode != ExitPassed {
+		var out bytes.Buffer
+		res.Print(&out)
+		t.Fatalf("exit %d\n%s", res.ExitCode, out.String())
+	}
+	if len(res.Faithfulness.Failed) != 1 || res.Faithfulness.Failed[0] != "discount" {
+		t.Errorf("failed = %v", res.Faithfulness.Failed)
+	}
+	if j.calls.Load() != 4 { // 2 good cases + the bad one twice
+		t.Errorf("judge called %d times, want a retry of the broken case", j.calls.Load())
+	}
+	if !strings.Contains(res.Markdown(), "1 cases failed after a retry") {
+		t.Errorf("markdown:\n%s", res.Markdown())
+	}
+
+	cfg, _ := LoadSuiteConfig(f.suite)
+	zero := 0.0
+	p := cfg.Profiles["nightly"]
+	p.MaxErrorRate = &zero
+	cfg.Profiles["nightly"] = p
+	if _, err := (&Suite{Config: cfg, Profile: "nightly", Retriever: mapRetriever(goodSearch), Generate: gen, Judge: &countingJudge{bad: "what is the discount cap?"}}).Run(context.Background()); err == nil {
+		t.Error("strict profile passed with a broken judgment")
+	}
+}
+
+// A baseline taken with another judge is not compared: the scores moved
+// because of the model, not the pipeline.
+func TestSuiteComponentsChangeSkipsMaxDrop(t *testing.T) {
+	f := newSuiteFixture(t, prSuite)
+	withJudge := func(name string) func(*Suite) {
+		return func(s *Suite) { s.Components = map[string]string{"retriever": "keyword", "chunker": name} }
+	}
+	base := runSuite(t, f, "pr", mapRetriever(goodSearch), withJudge("paragraphs"))
+	base.WriteJSON(f.baseline)
+	worse := map[string][]string{"how do I deploy?": {"rules.md#0", "deploy.md#1"}, "what is the discount cap?": {"rules.md#0"}}
+
+	res := runSuite(t, f, "pr", mapRetriever(worse), withJudge("MarkdownChunker:1500:0"))
+	if res.ExitCode != ExitPassed {
+		t.Fatalf("exit %d: a chunker change must not count as a drop", res.ExitCode)
+	}
+	for _, g := range res.Gates {
+		if g.Kind == "max_drop" && !strings.Contains(g.Note, "chunker paragraphs, this run MarkdownChunker:1500:0") {
+			t.Errorf("gate = %+v", g)
+		}
+	}
+	if res.Components["chunker"] != "MarkdownChunker:1500:0" {
+		t.Errorf("components not saved: %v", res.Components)
+	}
+	// Same components: the drop counts.
+	if res := runSuite(t, f, "pr", mapRetriever(worse), withJudge("paragraphs")); res.ExitCode != ExitFailed {
+		t.Errorf("exit %d with the same components", res.ExitCode)
+	}
+}

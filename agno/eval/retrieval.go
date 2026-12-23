@@ -94,6 +94,11 @@ type RetrievalEval struct {
 	K int
 	// Tags keeps only the cases with any of these tags; empty means all.
 	Tags []string
+	// MaxErrorRate is the share of cases whose search may still fail after
+	// one retry. They are kept in the result with Error set and left out of
+	// the metrics. Above it, Run returns an error. 0 stops at the first
+	// failure.
+	MaxErrorRate float64
 	// FilePathToSaveResults, when set, receives the result as JSON.
 	FilePathToSaveResults string
 	// PrintSummary and PrintResults write a report to Writer (default stdout).
@@ -121,6 +126,9 @@ type RetrievalCase struct {
 	// in the top K.
 	FirstRank int     `json:"first_rank"`
 	LatencyMs float64 `json:"latency_ms"`
+	// Error is set when the search failed even after a retry. The case is
+	// left out of the metrics.
+	Error string `json:"error,omitempty"`
 }
 
 // RetrievalResult is the result of a RetrievalEval.
@@ -134,6 +142,8 @@ type RetrievalResult struct {
 	NDCGAtK   float64 `json:"ndcg_at_k"`
 	// Misses are the IDs of the cases with no relevant result in the top K.
 	Misses []string `json:"misses"`
+	// Failed are the IDs of the cases whose search failed.
+	Failed []string `json:"failed,omitempty"`
 	// LatencyStats summarizes the search latency in milliseconds.
 	LatencyStats Stats `json:"latency_stats"`
 }
@@ -141,9 +151,15 @@ type RetrievalResult struct {
 // ComputeStats recomputes the means, misses and latency from Cases.
 func (r *RetrievalResult) ComputeStats() {
 	r.HitAtK, r.RecallAtK, r.MRR, r.NDCGAtK = 0, 0, 0, 0
-	r.Misses = nil
+	r.Misses, r.Failed = nil, nil
 	latencies := make([]float64, 0, len(r.Cases))
+	scored := 0
 	for _, c := range r.Cases {
+		if c.Error != "" {
+			r.Failed = append(r.Failed, c.ID)
+			continue
+		}
+		scored++
 		r.HitAtK += c.Hit
 		r.RecallAtK += c.Recall
 		r.MRR += c.RR
@@ -153,7 +169,7 @@ func (r *RetrievalResult) ComputeStats() {
 		}
 		latencies = append(latencies, c.LatencyMs)
 	}
-	if n := float64(len(r.Cases)); n > 0 {
+	if n := float64(scored); n > 0 {
 		r.HitAtK /= n
 		r.RecallAtK /= n
 		r.MRR /= n
@@ -194,12 +210,20 @@ func (r *RetrievalResult) PrintSummary(w io.Writer) {
 	fmt.Fprintf(w, "  MRR       %.3f\n", r.MRR)
 	fmt.Fprintf(w, "  NDCG@%d    %.3f\n", r.K, r.NDCGAtK)
 	fmt.Fprintf(w, "  latency   avg %.1f ms, p95 %.1f ms\n", r.LatencyStats.Avg, r.LatencyStats.P95)
+	if len(r.Failed) > 0 {
+		fmt.Fprintf(w, "\nFailed (%d): left out of the metrics\n", len(r.Failed))
+		for _, c := range r.Cases {
+			if c.Error != "" {
+				fmt.Fprintf(w, "  %s: %s\n", c.ID, c.Error)
+			}
+		}
+	}
 	if len(r.Misses) == 0 {
 		return
 	}
 	fmt.Fprintf(w, "\nMissed (%d): no relevant chunk in the top %d\n", len(r.Misses), r.K)
 	for _, c := range r.Cases {
-		if c.Hit != 0 {
+		if c.Hit != 0 || c.Error != "" {
 			continue
 		}
 		fmt.Fprintf(w, "  %s: %q\n", c.ID, c.Query)
@@ -217,6 +241,10 @@ func (r *RetrievalResult) PrintResults(w io.Writer) {
 		w = os.Stdout
 	}
 	for _, c := range r.Cases {
+		if c.Error != "" {
+			fmt.Fprintf(w, "  %-30s failed: %s\n", c.ID, c.Error)
+			continue
+		}
 		rank := "-"
 		if c.FirstRank > 0 {
 			rank = fmt.Sprint(c.FirstRank)
@@ -239,10 +267,21 @@ func (e *RetrievalEval) Run(ctx context.Context) (*RetrievalResult, error) {
 	}
 	k := e.Golden.k(e.K)
 	result := &RetrievalResult{K: k}
+	budget := &errorBudget{eval: "retrieval", rate: e.MaxErrorRate, total: len(cases)}
 	for _, c := range cases {
-		rc, err := scoreCase(ctx, e.Retriever, c, k)
+		var rc RetrievalCase
+		err := retryOnce(ctx, func() (err error) {
+			rc, err = scoreCase(ctx, e.Retriever, c, k)
+			return err
+		})
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err := budget.fail(err); err != nil {
+				return nil, err
+			}
+			rc = RetrievalCase{ID: c.ID, Query: c.Query, Error: err.Error()}
 		}
 		result.Cases = append(result.Cases, rc)
 	}

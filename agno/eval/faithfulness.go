@@ -30,7 +30,7 @@ const faithfulnessPrompt = `You check whether an answer is supported by the cont
 ## Instructions
 1. Split the answer into short, atomic factual claims. Leave out greetings, hedges and statements that the information was not found.
 2. For each claim, decide whether the chunks support it. A claim is supported only when a chunk states it or directly implies it. General knowledge does not count.
-3. For a supported claim, give the id of the chunk that supports it. For an unsupported claim, give an empty chunk.
+3. For a supported claim, give the id of the chunk that supports it, exactly as written in the chunk tag. A supported claim without a chunk id counts as unsupported. For an unsupported claim, give an empty chunk.
 4. If the answer only says the information is not in the context, return an empty list of claims.
 
 ## Output Format
@@ -47,7 +47,15 @@ type Claim struct {
 	// UnknownChunk is set when the judge cited a chunk that was not in the
 	// context. Such a claim counts as unsupported.
 	UnknownChunk bool `json:"unknown_chunk,omitempty"`
+	// NoChunk is set when the judge marked the claim supported but cited no
+	// chunk. Small judges do this often, right where the answer invents
+	// things, so such a claim counts as unsupported.
+	NoChunk bool `json:"no_chunk,omitempty"`
 }
+
+// counts reports whether the claim counts as supported: the judge said so
+// and cited a chunk that was in the context.
+func (cl Claim) counts() bool { return cl.Supported && !cl.UnknownChunk && !cl.NoChunk }
 
 // FaithfulnessCase is the result of one golden case.
 type FaithfulnessCase struct {
@@ -59,13 +67,16 @@ type FaithfulnessCase struct {
 	// Score is supported claims / claims; 1 when the answer makes no claim,
 	// such as "the documents do not say".
 	Score float64 `json:"score"`
+	// Error is set when the search, the generator or the judge failed even
+	// after a retry. The case is left out of the score.
+	Error string `json:"error,omitempty"`
 }
 
 // Unsupported returns the claims that count as unsupported.
 func (c FaithfulnessCase) Unsupported() []Claim {
 	var out []Claim
 	for _, cl := range c.Claims {
-		if !cl.Supported || cl.UnknownChunk {
+		if !cl.counts() {
 			out = append(out, cl)
 		}
 	}
@@ -80,18 +91,27 @@ type FaithfulnessResult struct {
 	// Claims and Supported count claims over every case.
 	Claims    int `json:"claims"`
 	Supported int `json:"supported"`
+	// Failed are the IDs of the cases that failed.
+	Failed []string `json:"failed,omitempty"`
 }
 
 // ComputeStats recomputes the totals from Cases.
 func (r *FaithfulnessResult) ComputeStats() {
 	r.Score, r.Claims, r.Supported = 0, 0, 0
+	r.Failed = nil
+	scored := 0
 	for _, c := range r.Cases {
+		if c.Error != "" {
+			r.Failed = append(r.Failed, c.ID)
+			continue
+		}
+		scored++
 		r.Score += c.Score
 		r.Claims += len(c.Claims)
 		r.Supported += len(c.Claims) - len(c.Unsupported())
 	}
-	if len(r.Cases) > 0 {
-		r.Score /= float64(len(r.Cases))
+	if scored > 0 {
+		r.Score /= float64(scored)
 	}
 }
 
@@ -101,8 +121,12 @@ func (r *FaithfulnessResult) PrintSummary(w io.Writer) {
 	if w == nil {
 		w = os.Stdout
 	}
-	fmt.Fprintf(w, "Faithfulness: %d cases, score %.3f (%d of %d claims supported)\n", len(r.Cases), r.Score, r.Supported, r.Claims)
+	fmt.Fprintf(w, "Faithfulness: %d cases, score %.3f (%d of %d claims supported)\n", len(r.Cases)-len(r.Failed), r.Score, r.Supported, r.Claims)
 	for _, c := range r.Cases {
+		if c.Error != "" {
+			fmt.Fprintf(w, "  %s: failed, left out of the score: %s\n", c.ID, c.Error)
+			continue
+		}
 		bad := c.Unsupported()
 		if len(bad) == 0 {
 			continue
@@ -110,8 +134,11 @@ func (r *FaithfulnessResult) PrintSummary(w io.Writer) {
 		fmt.Fprintf(w, "  %s: %q\n", c.ID, c.Query)
 		for _, cl := range bad {
 			note := ""
-			if cl.UnknownChunk {
+			switch {
+			case cl.UnknownChunk:
 				note = fmt.Sprintf(" (the judge cited %s, which was not in the context)", cl.Chunk)
+			case cl.NoChunk:
+				note = " (the judge called it supported but cited no chunk)"
 			}
 			fmt.Fprintf(w, "    unsupported: %s%s\n", cl.Text, note)
 		}
@@ -132,6 +159,10 @@ type FaithfulnessEval struct {
 	Golden    *GoldenSet
 	K         int
 	Tags      []string
+	// MaxErrorRate is the share of cases that may still fail after one
+	// retry; they are kept with Error set and left out of the score. Above
+	// it, Run returns an error. 0 stops at the first failure.
+	MaxErrorRate float64
 	// FilePathToSaveResults, when set, receives the result as JSON.
 	FilePathToSaveResults string
 	PrintSummary          bool
@@ -158,14 +189,25 @@ func (e *FaithfulnessEval) Run(ctx context.Context) (*FaithfulnessResult, error)
 	}
 	k := e.Golden.k(e.K)
 	result := &FaithfulnessResult{}
+	budget := &errorBudget{eval: "faithfulness", rate: e.MaxErrorRate, total: len(cases)}
 	for _, c := range cases {
-		hits, answer, err := generateAnswer(ctx, e.Retriever, e.Generate, c, k)
+		var fc FaithfulnessCase
+		err := retryOnce(ctx, func() error {
+			hits, answer, err := generateAnswer(ctx, e.Retriever, e.Generate, c, k)
+			if err != nil {
+				return err
+			}
+			fc, err = JudgeFaithfulness(ctx, e.Judge, c, hits, answer)
+			return err
+		})
 		if err != nil {
-			return nil, err
-		}
-		fc, err := JudgeFaithfulness(ctx, e.Judge, c, hits, answer)
-		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err := budget.fail(err); err != nil {
+				return nil, err
+			}
+			fc = FaithfulnessCase{ID: c.ID, Query: c.Query, Error: err.Error()}
 		}
 		result.Cases = append(result.Cases, fc)
 	}
@@ -230,10 +272,12 @@ func JudgeFaithfulness(ctx context.Context, judge Judge, c GoldenCase, hits []Hi
 	supported := 0
 	for i := range claims {
 		cl := &claims[i]
-		if cl.Supported && cl.Chunk != "" && !known[cl.Chunk] {
-			cl.UnknownChunk = true
+		cl.Chunk = strings.TrimSpace(cl.Chunk)
+		if cl.Supported {
+			cl.NoChunk = cl.Chunk == ""
+			cl.UnknownChunk = cl.Chunk != "" && !known[cl.Chunk]
 		}
-		if cl.Supported && !cl.UnknownChunk {
+		if cl.counts() {
 			supported++
 		}
 	}
@@ -267,11 +311,13 @@ func parseClaims(content string) ([]Claim, error) {
 	return *parsed.Claims, nil
 }
 
+// truncate keeps the first n runes, so a multi-byte letter is never cut.
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return string(r[:n]) + "…"
 }
 
 // DefaultGeneratorInstructions is the system prompt of ModelGenerator.
@@ -296,6 +342,9 @@ func ModelGenerator(model Judge, instructions string) Generator {
 		})
 		if err != nil {
 			return "", err
+		}
+		if resp == nil {
+			return "", errors.New("the model returned no response")
 		}
 		return resp.Content, nil
 	}

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/devalexandre/agno-golang/agno/document"
+	"github.com/devalexandre/agno-golang/agno/knowledge/chunking"
 )
 
 // LockVersion is the format version written to golden.lock files.
@@ -103,18 +104,22 @@ func WithExtensions(exts ...string) DirOption {
 // Default: "path#n". AgnoChunkID gives the names
 // the agno chunking strategies use when the document ID is its path.
 func WithChunkID(id func(path string, n int) string) DirOption {
-	return func(d *dirSource) { d.id = id }
+	return func(d *dirSource) { d.id, d.customID = id, true }
 }
 
-// AgnoChunkID names chunks like agno's chunking strategies do for a document
-// whose ID is its path: "path_chunk_n".
+// AgnoChunkID names chunks like agno's base chunking strategies (fixed size,
+// recursive, markdown, document, code) do for a document whose ID is its
+// path: "path_chunk_n", n from 0. PageChunker names them "path_n" from 1;
+// use FromDirStrategy, which takes the names from the strategy itself.
 func AgnoChunkID(path string, n int) string { return fmt.Sprintf("%s_chunk_%d", path, n) }
 
 type dirSource struct {
-	root  string
-	chunk func(string) []string
-	exts  []string
-	id    func(string, int) string
+	root     string
+	chunk    func(string) []string
+	strategy document.ChunkingStrategy
+	exts     []string
+	id       func(string, int) string
+	customID bool
 }
 
 // FromDir reads the files under root and splits each with chunk, which must
@@ -128,8 +133,64 @@ func FromDir(root string, chunk func(text string) []string, opts ...DirOption) C
 	return d
 }
 
+// FromDirStrategy reads the files under root and splits each with an agno
+// chunking strategy, the one the indexer uses. Each file becomes a document
+// whose ID and name are its path relative to root, and the chunks keep the
+// IDs the strategy gives them, so they match the index whatever the
+// strategy's naming. WithChunkID overrides the names. An error from the
+// strategy fails Chunks.
+//
+// Strategies that split with a model (AgenticChunker) or with embeddings
+// (SemanticChunker) do not split the same text the same way twice, so a
+// lock on their chunks would report changes that did not happen. They are
+// refused.
+func FromDirStrategy(root string, s document.ChunkingStrategy, opts ...DirOption) (ChunkSource, error) {
+	switch s.(type) {
+	case nil:
+		return nil, errors.New("eval: FromDirStrategy needs a chunking strategy")
+	case *chunking.AgenticChunking, *chunking.SemanticChunking:
+		return nil, fmt.Errorf("eval: %T does not split the same text the same way twice; lock the golden set on a deterministic chunker, such as MarkdownChunker or RecursiveChunker", s)
+	}
+	src := FromDir(root, nil, opts...).(*dirSource)
+	src.strategy = s
+	return src, nil
+}
+
+// split returns the non-empty chunks of one file, by ID.
+func (d *dirSource) split(rel, text string) (map[string]string, error) {
+	out := map[string]string{}
+	if d.strategy == nil {
+		n := 0
+		for _, piece := range d.chunk(text) {
+			if strings.TrimSpace(piece) == "" {
+				continue
+			}
+			out[d.id(rel, n)] = piece
+			n++
+		}
+		return out, nil
+	}
+	docs, err := d.strategy.Chunk(&document.Document{ID: rel, Name: rel, Content: text, Metadata: map[string]interface{}{"path": rel}})
+	if err != nil {
+		return nil, fmt.Errorf("chunking %s: %w", rel, err)
+	}
+	n := 0
+	for _, doc := range docs {
+		if doc == nil || strings.TrimSpace(doc.Content) == "" {
+			continue
+		}
+		id := doc.ID
+		if d.customID || id == "" {
+			id = d.id(rel, n)
+		}
+		out[id] = doc.Content
+		n++
+	}
+	return out, nil
+}
+
 func (d *dirSource) Chunks(ctx context.Context) (map[string]string, error) {
-	if d.chunk == nil {
+	if d.chunk == nil && d.strategy == nil {
 		return nil, errors.New("eval: FromDir needs a chunk function")
 	}
 	out := map[string]string{}
@@ -159,13 +220,12 @@ func (d *dirSource) Chunks(ctx context.Context) (map[string]string, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		n := 0
-		for _, piece := range d.chunk(string(data)) {
-			if strings.TrimSpace(piece) == "" {
-				continue
-			}
-			out[d.id(rel, n)] = piece
-			n++
+		pieces, err := d.split(rel, string(data))
+		if err != nil {
+			return err
+		}
+		for id, text := range pieces {
+			out[id] = text
 		}
 		return nil
 	})
@@ -193,6 +253,10 @@ func SplitParagraphs(text string) []string {
 
 // ChunkerFromStrategy turns an agno chunking strategy into the chunk
 // function FromDir takes, so the lock uses the same split as the indexer.
+//
+// Deprecated: a strategy error comes out as no chunks, which reports every
+// cited chunk as missing without saying why, and the chunk names do not
+// follow the strategy's. Use FromDirStrategy.
 func ChunkerFromStrategy(s document.ChunkingStrategy) func(string) []string {
 	return func(text string) []string {
 		docs, err := s.Chunk(&document.Document{Content: text})
@@ -256,9 +320,14 @@ type CheckEntry struct {
 	// Cases are the golden cases that cite the chunk.
 	Cases []string `json:"cases"`
 	// SuggestedID is the chunk's new ID when it moved. Candidates lists
-	// every ID with the same text, when there is more than one.
+	// every ID in the same file with the same text, when there is more than
+	// one.
 	SuggestedID string   `json:"suggested_id,omitempty"`
 	Candidates  []string `json:"candidates,omitempty"`
+	// AlsoAt lists chunks of other files that hold the old text, such as
+	// a repeated paragraph. They are only a hint: a chunk counts as moved
+	// only within its own file.
+	AlsoAt []string `json:"also_at,omitempty"`
 }
 
 // CheckReport is the result of CheckGolden.
@@ -325,20 +394,33 @@ func CheckGolden(ctx context.Context, g *GoldenSet, lock *GoldenLock, src ChunkS
 			e.State = ChunkUnlocked
 		case exists && HashChunk(text) == locked:
 			e.State = ChunkOK
-		case len(byHash[locked]) > 0:
-			// The same text lives under another ID. This comes before
-			// "changed" because inserting a paragraph shifts the numbers:
-			// the old ID still exists, now holding other text.
-			e.State = ChunkMoved
-			e.Candidates = byHash[locked]
-			e.SuggestedID = nearestID(id, e.Candidates)
-			if len(e.Candidates) == 1 {
-				e.Candidates = nil
-			}
-		case exists:
-			e.State = ChunkChanged
 		default:
-			e.State = ChunkMissing
+			// The same text under another ID of the same file means it moved.
+			// This comes before "changed" because inserting a paragraph
+			// shifts the numbers: the old ID still exists, now holding
+			// other text. The same text in another file is a coincidence,
+			// such as a repeated paragraph, so it is only reported.
+			var same []string
+			for _, other := range byHash[locked] {
+				if chunkFile(other) == chunkFile(id) {
+					same = append(same, other)
+				} else {
+					e.AlsoAt = append(e.AlsoAt, other)
+				}
+			}
+			switch {
+			case len(same) > 0:
+				e.State = ChunkMoved
+				e.SuggestedID = same[0]
+				if len(same) > 1 {
+					e.Candidates = same
+				}
+				e.AlsoAt = nil
+			case exists:
+				e.State = ChunkChanged
+			default:
+				e.State = ChunkMissing
+			}
 		}
 		report.Entries = append(report.Entries, e)
 	}
@@ -351,26 +433,20 @@ func CheckGolden(ctx context.Context, g *GoldenSet, lock *GoldenLock, src ChunkS
 	return report, nil
 }
 
-// nearestID picks, among candidates, one from the same file as old when
-// there is one, else the first.
-func nearestID(old string, candidates []string) string {
-	prefix := chunkFile(old)
-	for _, c := range candidates {
-		if chunkFile(c) == prefix {
-			return c
-		}
-	}
-	return candidates[0]
-}
+// pageSuffix matches PageChunker's "_n" chunk suffix.
+var pageSuffix = regexp.MustCompile(`_[0-9]+$`)
 
-// chunkFile strips the chunk number from an ID: "a.md#3" -> "a.md",
-// "a.md_chunk_3" -> "a.md".
+// chunkFile strips the chunk number from an ID: "a.md#3", "a.md_chunk_3"
+// and "a.md_3" all give "a.md".
 func chunkFile(id string) string {
 	if i := strings.LastIndex(id, "#"); i >= 0 {
 		return id[:i]
 	}
 	if i := strings.LastIndex(id, "_chunk_"); i >= 0 {
 		return id[:i]
+	}
+	if loc := pageSuffix.FindStringIndex(id); loc != nil {
+		return id[:loc[0]]
 	}
 	return id
 }
@@ -398,7 +474,7 @@ func (r *CheckReport) Print(w io.Writer) {
 		case ChunkMoved:
 			fmt.Fprintf(w, "            now at %s", e.SuggestedID)
 			if len(e.Candidates) > 1 {
-				fmt.Fprintf(w, " (same text also at %s)", strings.Join(e.Candidates, ", "))
+				fmt.Fprintf(w, " (same text also at %s)", strings.Join(e.Candidates[1:], ", "))
 			}
 			fmt.Fprintln(w)
 		case ChunkChanged:
@@ -407,6 +483,9 @@ func (r *CheckReport) Print(w io.Writer) {
 			fmt.Fprintln(w, "            no chunk has this ID or this text anymore")
 		case ChunkUnlocked:
 			fmt.Fprintln(w, "            not in the lock yet")
+		}
+		if len(e.AlsoAt) > 0 {
+			fmt.Fprintf(w, "            the old text is also in %s (another file, so not a move)\n", strings.Join(e.AlsoAt, ", "))
 		}
 	}
 	fmt.Fprintln(w, "\nReview the cases, update relevant or expected_answer in the golden set, then run lock.")

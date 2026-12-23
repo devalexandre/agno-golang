@@ -10,11 +10,13 @@ setup:
   #   retriever: { type: qdrant, host: localhost, port: 6334, collection: handbook, search: hybrid }
   #   embedder:  { provider: ollama, model: nomic-embed-text, dimensions: 768 }
   retriever: { type: keyword }
-  # Answers come from a local model; a stronger one judges them.
-  generator: { provider: ollama, model: llama3.1:8b }
+  # A small local model answers; a stronger model judges it. A model judging
+  # its own answers is too lenient. num_ctx keeps Ollama from cutting the
+  # judge's prompt (instructions + k chunks + answer).
+  generator: { provider: ollama, model: qwen3.5:4b, num_ctx: 8192 }
   judge:     { provider: anthropic, model: claude-opus-5-5 }   # reads ANTHROPIC_API_KEY
-  # All local instead:
-  #   judge: { provider: ollama, model: llama3.1:8b }
+  # All local instead, with a larger judge than the generator:
+  #   judge: { provider: ollama, model: qwen3.5:9b, num_ctx: 8192 }
 
 profiles:
   # Every pull request: fast, no model calls.
@@ -29,6 +31,7 @@ profiles:
   # Every night: all cases, plus answers judged by a model.
   nightly:
     check_golden: true
+    max_error_rate: 0.1   # cases that may fail after a retry (timeouts, broken JSON)
     retrieval:
       k: 3
       min: { hit: 0.80, ndcg: 0.60 }

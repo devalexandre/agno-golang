@@ -25,7 +25,7 @@ const DefaultK = 5
 //	    query: "how do I deploy the service?"
 //	    relevant:
 //	      - id: "deploy/cloud-run.md#2"
-//	        grade: 2
+//	        grade: 3
 //	    expected_answer: "With make deploy, which publishes to Cloud Run."
 //	    tags: [smoke]
 type GoldenSet struct {
@@ -54,8 +54,8 @@ type GoldenCase struct {
 type GoldenRelevant struct {
 	// ID is the Document.ID the indexer stores for the chunk.
 	ID string `yaml:"id" json:"id"`
-	// Grade is how much the chunk answers the query: 2 complete, 1 helps,
-	// 0 irrelevant. It is optional and defaults to 1; only NDCG uses values
+	// Grade is how much the chunk answers the query: 3 answers it fully,
+	// 2 mostly, 1 helps, 0 irrelevant. It is optional and defaults to 1; only NDCG uses values
 	// other than 1. Allowed range: 0 to MaxGrade.
 	Grade *float64 `yaml:"grade,omitempty" json:"grade,omitempty"`
 }
