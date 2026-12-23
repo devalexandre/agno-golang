@@ -795,50 +795,60 @@ func (r *SuiteResult) verdict() string {
 }
 
 // Print writes the text report: gates, baseline comparison, the golden set
-// check and the cases that went wrong.
+// check and the cases that went wrong. It is colored when w is a terminal
+// (see UseColor).
 func (r *SuiteResult) Print(w io.Writer) {
 	if w == nil {
 		w = os.Stdout
 	}
-	fmt.Fprintf(w, "Profile %s: %s\n\n", r.Profile, r.verdict())
+	r.PrintColor(w, UseColor(w))
+}
+
+// PrintColor writes the text report, with ANSI colors when color is true.
+func (r *SuiteResult) PrintColor(w io.Writer, color bool) {
+	if w == nil {
+		w = os.Stdout
+	}
+	st := textStyle{color: color}
+	fmt.Fprintf(w, "%s %s: %s\n\n", st.bold("Profile"), st.bold(r.Profile), st.verdict(r.ExitCode, r.verdict()))
 	if r.Check != nil && r.Check.NeedsReview() {
-		r.Check.Print(w)
+		r.Check.print(w, st)
 		fmt.Fprintln(w)
 	}
 	for _, g := range r.Gates {
-		mark := "ok  "
-		if !g.Passed {
-			mark = "FAIL"
-		}
+		mark := st.mark(g.Passed)
 		switch {
 		case g.Kind == "min":
-			fmt.Fprintf(w, "  %s %-12s %-9s %.3f  (min %.3f)\n", mark, g.Eval, g.Metric, g.Value, g.Limit)
+			fmt.Fprintf(w, "  %s %-12s %-9s %.3f  %s\n", mark, g.Eval, g.Metric, g.Value, st.dim(fmt.Sprintf("(min %.3f)", g.Limit)))
 		case g.Note != "":
-			fmt.Fprintf(w, "  %s %-12s %-9s %s\n", mark, g.Eval, g.Metric, g.Note)
+			fmt.Fprintf(w, "  %s %-12s %-9s %s\n", mark, g.Eval, g.Metric, st.dim(g.Note))
 		default:
-			fmt.Fprintf(w, "  %s %-12s %-9s %.3f vs baseline %.3f  (drop %+.3f, max %.3f)\n", mark, g.Eval, g.Metric, g.Value, g.Baseline, g.Baseline-g.Value, g.Limit)
+			fmt.Fprintf(w, "  %s %-12s %-9s %.3f vs baseline %.3f  %s\n", mark, g.Eval, g.Metric, g.Value, g.Baseline,
+				st.dim(fmt.Sprintf("(drop %+.3f, max %.3f)", g.Baseline-g.Value, g.Limit)))
 		}
 	}
 	if b := r.Baseline; b != nil {
-		fmt.Fprintf(w, "\n  baseline: %d cases in common, %d new, %d gone\n", b.Shared, len(b.Added), len(b.Removed))
+		fmt.Fprintf(w, "\n  %s\n", st.dim(fmt.Sprintf("baseline: %d cases in common, %d new, %d gone", b.Shared, len(b.Added), len(b.Removed))))
 	}
 	if r.Retrieval != nil {
 		fmt.Fprintln(w)
-		r.Retrieval.PrintSummary(w)
+		r.Retrieval.printSummary(w, st)
 	}
 	if r.Faithfulness != nil {
 		fmt.Fprintln(w)
-		r.Faithfulness.PrintSummary(w)
+		r.Faithfulness.printSummary(w, st)
 	}
 	if r.Correctness != nil {
-		fmt.Fprintf(w, "\nCorrectness: %d cases, average %.2f of 10\n", len(r.Correctness.Cases), r.Correctness.AvgScore)
-		for _, c := range r.Correctness.Cases {
-			if c.Error != "" {
-				fmt.Fprintf(w, "  %s failed, left out of the average: %s\n", c.ID, truncate(c.Error, 300))
+		c := r.Correctness
+		fmt.Fprintf(w, "\n%s %s\n", st.bold("Correctness:"), fmt.Sprintf("%d cases, average %.2f of 10", len(c.Cases), c.AvgScore))
+		fmt.Fprintf(w, "  %-10s %5.2f  %s\n", "score", c.AvgScore, st.bar(c.AvgScore/10))
+		for _, cc := range c.Cases {
+			if cc.Error != "" {
+				fmt.Fprintf(w, "  %s failed, left out of the average: %s\n", st.red(cc.ID), truncate(cc.Error, 300))
 				continue
 			}
-			if c.Score < 7 {
-				fmt.Fprintf(w, "  %s scored %d: %s\n", c.ID, c.Score, truncate(c.Reason, 300))
+			if cc.Score < 7 {
+				fmt.Fprintf(w, "  %s scored %d: %s\n", st.yellow(cc.ID), cc.Score, truncate(cc.Reason, 300))
 			}
 		}
 	}

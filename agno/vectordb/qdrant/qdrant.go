@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/devalexandre/agno-golang/agno/document"
 	"github.com/devalexandre/agno-golang/agno/embedder"
@@ -16,6 +17,12 @@ type Qdrant struct {
 	*vectordb.BaseVectorDB
 	client     *qdrant.Client
 	collection string
+
+	keywordCandidates  int
+	hybridVectorWeight float64
+
+	textIndexMu    sync.Mutex
+	textIndexReady bool
 }
 
 // QdrantConfig holds configuration for Qdrant
@@ -26,6 +33,12 @@ type QdrantConfig struct {
 	Embedder   embedder.Embedder
 	SearchType vectordb.SearchType
 	Distance   vectordb.Distance
+	// KeywordCandidates caps the points keyword search reads back before
+	// ranking them with BM25. Zero means DefaultKeywordCandidates.
+	KeywordCandidates int
+	// HybridVectorWeight is the vector side's weight in hybrid search, in
+	// (0,1); keyword search gets the rest. Zero means 0.7.
+	HybridVectorWeight float64
 }
 
 // NewQdrant creates a new Qdrant instance
@@ -53,12 +66,24 @@ func NewQdrant(config QdrantConfig) (*Qdrant, error) {
 		distance = vectordb.DistanceCosine
 	}
 
+	keywordCandidates := config.KeywordCandidates
+	if keywordCandidates <= 0 {
+		keywordCandidates = DefaultKeywordCandidates
+	}
+	hybridWeight := config.HybridVectorWeight
+	if hybridWeight <= 0 || hybridWeight >= 1 {
+		hybridWeight = 0.7
+	}
+
 	baseVectorDB := vectordb.NewBaseVectorDB(config.Embedder, searchType, distance)
 
 	return &Qdrant{
 		BaseVectorDB: baseVectorDB,
 		client:       client,
 		collection:   collection,
+
+		keywordCandidates:  keywordCandidates,
+		hybridVectorWeight: hybridWeight,
 	}, nil
 }
 
@@ -97,8 +122,10 @@ func (q *Qdrant) Create(ctx context.Context) error {
 			},
 		},
 	})
-
-	return err
+	if err != nil {
+		return err
+	}
+	return q.ensureTextIndex(ctx)
 }
 
 // Exists checks if the collection exists
@@ -118,6 +145,9 @@ func (q *Qdrant) Drop(ctx context.Context) error {
 	}
 
 	err = q.client.DeleteCollection(ctx, q.collection)
+	q.textIndexMu.Lock()
+	q.textIndexReady = false
+	q.textIndexMu.Unlock()
 	return err
 }
 
@@ -297,155 +327,29 @@ func (q *Qdrant) VectorSearch(ctx context.Context, query string, limit int, filt
 	return results, nil
 }
 
-// KeywordSearch performs keyword search using Qdrant's text matching
-func (q *Qdrant) KeywordSearch(ctx context.Context, query string, limit int, filters map[string]interface{}) ([]*vectordb.SearchResult, error) {
-	// Create filter that includes the content search
-	contentFilter := &qdrant.Filter{
-		Must: []*qdrant.Condition{
-			{
-				ConditionOneOf: &qdrant.Condition_Field{
-					Field: &qdrant.FieldCondition{
-						Key: "content",
-						Match: &qdrant.Match{
-							MatchValue: &qdrant.Match_Text{
-								Text: query,
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Add additional filters if provided
-	if filters != nil && len(filters) > 0 {
-		additionalFilter := createQdrantFilter(filters)
-		if additionalFilter != nil {
-			contentFilter.Must = append(contentFilter.Must, additionalFilter.Must...)
-		}
-	}
-
-	// Use query with filter - need a dummy vector for the query
-	dummyVector := make([]float32, q.Dimensions)
-	result, err := q.client.Query(ctx, &qdrant.QueryPoints{
-		CollectionName: q.collection,
-		Query: &qdrant.Query{
-			Variant: &qdrant.Query_Nearest{
-				Nearest: &qdrant.VectorInput{
-					Variant: &qdrant.VectorInput_Dense{
-						Dense: &qdrant.DenseVector{
-							Data: dummyVector,
-						},
-					},
-				},
-			},
-		},
-		Filter: contentFilter,
-		Limit:  func() *uint64 { l := uint64(limit); return &l }(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to search points: %w", err)
-	}
-
-	// Convert to standard search results
-	var results []*vectordb.SearchResult
-	for _, point := range result {
-		doc, err := q.payloadToDocument(point.Payload)
-		if err != nil {
-			continue // Skip invalid documents
-		}
-
-		// Set the ID from the point ID if not already set
-		if doc.ID == "" {
-			doc.ID = pointIDToString(point.Id)
-		}
-
-		searchResult := &vectordb.SearchResult{
-			Document: doc,
-			Score:    float64(point.Score),
-			Distance: 1.0 - float64(point.Score),
-		}
-
-		results = append(results, searchResult)
-	}
-
-	return results, nil
-}
-
-// HybridSearch performs hybrid vector + keyword search
+// HybridSearch fuses vector search and BM25 keyword search with weighted
+// Reciprocal Rank Fusion: each list contributes weight/(60+rank). Vector
+// results weigh HybridVectorWeight (default 0.7), keyword results the rest.
 func (q *Qdrant) HybridSearch(ctx context.Context, query string, limit int, filters map[string]interface{}) ([]*vectordb.SearchResult, error) {
-	// Get vector search results
 	vectorResults, err := q.VectorSearch(ctx, query, limit*2, filters)
 	if err != nil {
 		return nil, fmt.Errorf("vector search failed: %w", err)
 	}
-
-	// Get keyword search results
 	keywordResults, err := q.KeywordSearch(ctx, query, limit*2, filters)
 	if err != nil {
 		return nil, fmt.Errorf("keyword search failed: %w", err)
 	}
-
-	// Combine and rerank results
-	resultMap := make(map[string]*vectordb.SearchResult)
-
-	// Add vector results with weight
-	for i, result := range vectorResults {
-		score := 1.0 - (float64(i) / float64(len(vectorResults)))
-		result.Score = score * 0.7 // 70% weight for vector search
-		resultMap[result.Document.ID] = result
-	}
-
-	// Add keyword results with weight
-	for i, result := range keywordResults {
-		score := 1.0 - (float64(i) / float64(len(keywordResults)))
-		if existing, exists := resultMap[result.Document.ID]; exists {
-			existing.Score += score * 0.3 // 30% weight for keyword search
-		} else {
-			result.Score = score * 0.3
-			resultMap[result.Document.ID] = result
-		}
-	}
-
-	// Convert to slice and sort by combined score
-	var combinedResults []*vectordb.SearchResult
-	for _, result := range resultMap {
-		combinedResults = append(combinedResults, result)
-	}
-
-	// Sort by score (descending)
-	for i := 0; i < len(combinedResults)-1; i++ {
-		for j := i + 1; j < len(combinedResults); j++ {
-			if combinedResults[i].Score < combinedResults[j].Score {
-				combinedResults[i], combinedResults[j] = combinedResults[j], combinedResults[i]
-			}
-		}
-	}
-
-	// Limit results
-	if len(combinedResults) > limit {
-		combinedResults = combinedResults[:limit]
-	}
-
-	return combinedResults, nil
+	w := q.hybridVectorWeight
+	return fuseRRF(limit, [][]*vectordb.SearchResult{vectorResults, keywordResults}, []float64{w, 1 - w}), nil
 }
 
 // GetCount returns the number of documents in the collection
 func (q *Qdrant) GetCount(ctx context.Context) (int64, error) {
-	// Use scroll to count points since there's no direct count method
-	result, err := q.client.Scroll(ctx, &qdrant.ScrollPoints{
-		CollectionName: q.collection,
-		Limit:          func() *uint32 { l := uint32(1); return &l }(),
-		WithPayload:    &qdrant.WithPayloadSelector{SelectorOptions: &qdrant.WithPayloadSelector_Enable{Enable: false}},
-		WithVectors:    &qdrant.WithVectorsSelector{SelectorOptions: &qdrant.WithVectorsSelector_Enable{Enable: false}},
-	})
+	n, err := q.count(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-
-	// This is a simplified approach - in practice, you'd need to paginate through all results
-	// For now, return a basic estimate
-	return int64(len(result)), nil
+	return int64(n), nil
 }
 
 // DocExists checks if a document exists

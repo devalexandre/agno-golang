@@ -199,39 +199,51 @@ func (r *RetrievalResult) JSON() ([]byte, error) {
 }
 
 // PrintSummary writes the metrics and, under them, the cases that missed
-// with what the search returned instead. That list says what to fix.
+// with what the search returned instead. That list says what to fix. It is
+// colored when w is a terminal (see UseColor).
 func (r *RetrievalResult) PrintSummary(w io.Writer) {
 	if w == nil {
 		w = os.Stdout
 	}
-	fmt.Fprintf(w, "Retrieval: %d cases, k=%d\n", len(r.Cases), r.K)
-	fmt.Fprintf(w, "  hit@%d     %.3f\n", r.K, r.HitAtK)
-	fmt.Fprintf(w, "  recall@%d  %.3f\n", r.K, r.RecallAtK)
-	fmt.Fprintf(w, "  MRR       %.3f\n", r.MRR)
-	fmt.Fprintf(w, "  NDCG@%d    %.3f\n", r.K, r.NDCGAtK)
-	fmt.Fprintf(w, "  latency   avg %.1f ms, p95 %.1f ms\n", r.LatencyStats.Avg, r.LatencyStats.P95)
+	r.printSummary(w, textStyle{color: UseColor(w)})
+}
+
+func (r *RetrievalResult) printSummary(w io.Writer, st textStyle) {
+	fmt.Fprintf(w, "%s %d cases, k=%d\n", st.bold("Retrieval:"), len(r.Cases), r.K)
+	for _, m := range []struct {
+		name  string
+		value float64
+	}{
+		{fmt.Sprintf("hit@%d", r.K), r.HitAtK},
+		{fmt.Sprintf("recall@%d", r.K), r.RecallAtK},
+		{"MRR", r.MRR},
+		{fmt.Sprintf("NDCG@%d", r.K), r.NDCGAtK},
+	} {
+		fmt.Fprintf(w, "  %-10s %.3f  %s\n", m.name, m.value, st.bar(m.value))
+	}
+	fmt.Fprintf(w, "  %-10s %s\n", "latency", st.dim(fmt.Sprintf("avg %.1f ms · p95 %.1f ms", r.LatencyStats.Avg, r.LatencyStats.P95)))
 	if len(r.Failed) > 0 {
-		fmt.Fprintf(w, "\nFailed (%d): left out of the metrics\n", len(r.Failed))
+		fmt.Fprintf(w, "\n%s left out of the metrics\n", st.red(fmt.Sprintf("Failed (%d):", len(r.Failed))))
 		for _, c := range r.Cases {
 			if c.Error != "" {
-				fmt.Fprintf(w, "  %s: %s\n", c.ID, c.Error)
+				fmt.Fprintf(w, "  %s: %s\n", st.bold(c.ID), c.Error)
 			}
 		}
 	}
 	if len(r.Misses) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "\nMissed (%d): no relevant chunk in the top %d\n", len(r.Misses), r.K)
+	fmt.Fprintf(w, "\n%s no relevant chunk in the top %d\n", st.yellow(fmt.Sprintf("Missed (%d):", len(r.Misses))), r.K)
 	for _, c := range r.Cases {
 		if c.Hit != 0 || c.Error != "" {
 			continue
 		}
-		fmt.Fprintf(w, "  %s: %q\n", c.ID, c.Query)
+		fmt.Fprintf(w, "  %s: %q\n", st.bold(c.ID), c.Query)
 		if len(c.Retrieved) == 0 {
-			fmt.Fprintln(w, "    the search returned nothing")
+			fmt.Fprintln(w, st.dim("    the search returned nothing"))
 			continue
 		}
-		fmt.Fprintf(w, "    returned: %s\n", strings.Join(c.Retrieved, ", "))
+		fmt.Fprintf(w, "    %s %s\n", st.dim("returned:"), st.dim(strings.Join(c.Retrieved, ", ")))
 	}
 }
 

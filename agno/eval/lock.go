@@ -451,32 +451,54 @@ func chunkFile(id string) string {
 	return id
 }
 
-// Print writes the chunks that need review, or a one-line all-clear.
+// Print writes the chunks that need review, or a one-line all-clear. It is
+// colored when w is a terminal (see UseColor).
 func (r *CheckReport) Print(w io.Writer) {
 	if w == nil {
 		w = os.Stdout
 	}
+	r.print(w, textStyle{color: UseColor(w)})
+}
+
+// PrintColor writes the report, with ANSI colors when color is true.
+func (r *CheckReport) PrintColor(w io.Writer, color bool) {
+	if w == nil {
+		w = os.Stdout
+	}
+	r.print(w, textStyle{color: color})
+}
+
+func (r *CheckReport) print(w io.Writer, st textStyle) {
 	if !r.NeedsReview() {
-		fmt.Fprintf(w, "Golden set ok: %d chunks unchanged.\n", len(r.Entries))
+		fmt.Fprintf(w, "%s %d chunks unchanged.\n", st.green("✓ Golden set ok:"), len(r.Entries))
 		if len(r.Stale) > 0 {
-			fmt.Fprintf(w, "%d lock entries are no longer cited; the next lock removes them.\n", len(r.Stale))
+			fmt.Fprintln(w, st.dim(fmt.Sprintf("%d lock entries are no longer cited; the next lock removes them.", len(r.Stale))))
 		}
 		return
 	}
-	fmt.Fprintf(w, "The golden set needs review: %d changed, %d moved, %d missing, %d unlocked.\n\n",
+	fmt.Fprintf(w, "%s %d changed, %d moved, %d missing, %d unlocked.\n\n", st.bold(st.yellow("The golden set needs review:")),
 		r.Count(ChunkChanged), r.Count(ChunkMoved), r.Count(ChunkMissing), r.Count(ChunkUnlocked))
 	for _, e := range r.Entries {
 		if e.State == ChunkOK {
 			continue
 		}
-		fmt.Fprintf(w, "  %-9s %s  (cases: %s)\n", e.State, e.ChunkID, strings.Join(e.Cases, ", "))
+		state := fmt.Sprintf("%-9s", e.State)
+		switch e.State {
+		case ChunkMissing:
+			state = st.red(state)
+		case ChunkMoved:
+			state = st.cyan(state)
+		default:
+			state = st.yellow(state)
+		}
+		fmt.Fprintf(w, "  %s %s  %s\n", state, st.bold(e.ChunkID), st.dim("(cases: "+strings.Join(e.Cases, ", ")+")"))
 		switch e.State {
 		case ChunkMoved:
-			fmt.Fprintf(w, "            now at %s", e.SuggestedID)
+			line := "now at " + e.SuggestedID
 			if len(e.Candidates) > 1 {
-				fmt.Fprintf(w, " (same text also at %s)", strings.Join(e.Candidates[1:], ", "))
+				line += " (same text also at " + strings.Join(e.Candidates[1:], ", ") + ")"
 			}
-			fmt.Fprintln(w)
+			fmt.Fprintf(w, "            %s\n", line)
 		case ChunkChanged:
 			fmt.Fprintln(w, "            the text changed: confirm the answer is still there")
 		case ChunkMissing:
@@ -485,8 +507,8 @@ func (r *CheckReport) Print(w io.Writer) {
 			fmt.Fprintln(w, "            not in the lock yet")
 		}
 		if len(e.AlsoAt) > 0 {
-			fmt.Fprintf(w, "            the old text is also in %s (another file, so not a move)\n", strings.Join(e.AlsoAt, ", "))
+			fmt.Fprintf(w, "            %s\n", st.dim("the old text is also in "+strings.Join(e.AlsoAt, ", ")+" (another file, so not a move)"))
 		}
 	}
-	fmt.Fprintln(w, "\nReview the cases, update relevant or expected_answer in the golden set, then run lock.")
+	fmt.Fprintln(w, "\n"+st.dim("Review the cases, update relevant or expected_answer in the golden set, then run lock."))
 }

@@ -17,7 +17,7 @@ import (
 func setupQdrantContainer(ctx context.Context) (testcontainers.Container, string, int, error) {
 	req := testcontainers.ContainerRequest{
 		Image:        "qdrant/qdrant:latest",
-		ExposedPorts: []string{"6333/tcp"},
+		ExposedPorts: []string{"6333/tcp", "6334/tcp"},
 		WaitingFor:   wait.ForHTTP("/").WithPort("6333/tcp").WithStartupTimeout(60 * time.Second),
 	}
 
@@ -34,7 +34,8 @@ func setupQdrantContainer(ctx context.Context) (testcontainers.Container, string
 		return nil, "", 0, fmt.Errorf("failed to get container host: %w", err)
 	}
 
-	mappedPort, err := container.MappedPort(ctx, "6333")
+	// The Go client speaks gRPC, on 6334; 6333 is the HTTP API.
+	mappedPort, err := container.MappedPort(ctx, "6334")
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("failed to get mapped port: %w", err)
 	}
@@ -434,4 +435,80 @@ func TestQdrantBatchSearch(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestQdrantKeywordAndHybridSearch(t *testing.T) {
+	ctx := context.Background()
+	container, host, port, err := setupQdrantContainer(ctx)
+	if err != nil {
+		t.Fatalf("Failed to setup Qdrant container: %v", err)
+	}
+	defer container.Terminate(ctx)
+
+	db, err := NewQdrant(QdrantConfig{
+		Host:       host,
+		Port:       port,
+		Collection: "keyword_test",
+		Embedder:   embedder.NewMockEmbedder(64),
+		SearchType: vectordb.SearchTypeHybrid,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Create(ctx); err != nil {
+		t.Fatal(err)
+	}
+	docs := []*document.Document{
+		{ID: "1", Content: "Set MaxRetries on the model to retry a failed request."},
+		{ID: "2", Content: "When the provider answers ERR_RATE_LIMIT, retry later. Retry, retry."},
+		{ID: "3", Content: "Agents keep the conversation in session storage."},
+		{ID: "4", Content: "Configuração de sessão no banco."},
+	}
+	if err := db.Upsert(ctx, docs, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// A whole question: only its content words count.
+	got, err := db.KeywordSearch(ctx, "how do I retry a request?", 5, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("keyword results = %d, want 2", len(got))
+	}
+	if got[0].Score < got[1].Score || got[0].Score <= 0 {
+		t.Errorf("results not ranked: %.3f, %.3f", got[0].Score, got[1].Score)
+	}
+
+	// Accents are folded on both sides.
+	got, err = db.KeywordSearch(ctx, "configuracao", 5, nil)
+	if err != nil || len(got) != 1 || got[0].Document.ID != "4" {
+		t.Fatalf("accent folding: %v, %v", got, err)
+	}
+
+	// Nothing to search for.
+	if got, err := db.KeywordSearch(ctx, "how do I?", 5, nil); err != nil || len(got) != 0 {
+		t.Fatalf("stopwords only: %v, %v", got, err)
+	}
+
+	// Hybrid puts the exact-term chunk first even with a meaningless embedder.
+	hy, err := db.HybridSearch(ctx, "ERR_RATE_LIMIT", 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hy) == 0 || hy[0].Document.ID != "2" {
+		t.Fatalf("hybrid top = %v, want doc 2", hy)
+	}
+
+	// Drop and Create again: the index is rebuilt.
+	if err := db.Drop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Upsert(ctx, docs, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := db.KeywordSearch(ctx, "configuracao", 5, nil); err != nil || len(got) != 1 {
+		t.Fatalf("after recreate: %v, %v", got, err)
+	}
 }

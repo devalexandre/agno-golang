@@ -203,7 +203,7 @@ agno-eval baseline --from out.json     # promote a passed run
 agno-eval new-case "how do I roll back?"
 ```
 
-Every command takes `--suite` (default `evals/suite.yaml`), `--golden` and `--docs`. A path of `-` writes to standard output. `baseline` refuses a run that did not pass.
+Every command takes `--suite` (default `evals/suite.yaml`), `--golden`, `--docs` and `--color` (`auto`, `always`, `never`): the report has colors and a bar per metric on a terminal, plain text elsewhere, and `NO_COLOR` turns colors off. A path of `-` writes to standard output. `baseline` refuses a run that did not pass.
 
 `new-case` shows the top 10 chunks for a question and prints a case to paste into the golden set, with every chunk commented out: uncomment the ones that answer the question. A golden set copied from what the search returns today would always score a hit.
 
