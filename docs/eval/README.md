@@ -70,7 +70,9 @@ r := &eval.RetrievalEval{
 res, err := r.Run(ctx)
 ```
 
-`eval.KeywordRetriever(chunks)` is a BM25 search in memory. It needs no database, which is useful in examples, in tests, and as a floor to compare a vector store with.
+`eval.KeywordRetriever(chunks)` is a BM25 search in memory. It needs no database, which is useful in examples, in tests, and as a floor to compare a vector store with. It ignores case and accents, so "configuração" matches "configuracao".
+
+A case whose search fails is tried once more. If it still fails, it is kept in the result with `Error` set and left out of the metrics. `MaxErrorRate` says how many such cases are allowed before `Run` returns an error; 0 stops at the first one.
 
 ## The lock: noticing when the documents change
 
@@ -87,13 +89,20 @@ agno-eval check   # exit 3 if a cited chunk needs review
 |---|---|---|
 | `ok` | same ID, same text | nothing |
 | `changed` | same ID, different text | reread the case; update it and lock again |
-| `moved` | the same text now has another ID (a paragraph was inserted above it) | replace the ID with the suggested one |
+| `moved` | the same text now has another ID in the same file (a paragraph was inserted above it) | replace the ID with the suggested one |
 | `missing` | the ID and the text are gone | find the new chunk or drop the case |
 | `unlocked` | cited but not in the lock yet | run `lock` |
 
-Only whitespace changes keep the hash. A changed word changes it.
+Only whitespace changes keep the hash. A changed word changes it. When the old text exists only in another file, such as a repeated "contact support" paragraph, the chunk is `changed` or `missing`, and the report notes where the old text is as a hint.
 
-The lock reads the chunks with the same chunker as the indexer, from a `ChunkSource`. `eval.FromDir(root, chunk)` reads a directory of documents; `eval.ChunkerFromStrategy(strategy)` turns an agno chunking strategy into the `chunk` function. Chunks are named `path#n` by default, or `path_chunk_n` with `eval.WithChunkID(eval.AgnoChunkID)`.
+The lock reads the chunks with the same chunker as the indexer, from a `ChunkSource`:
+
+| Source | Chunk names |
+|---|---|
+| `eval.FromDirStrategy(root, strategy)` | the strategy's own, as the indexer stores them: `path_chunk_n` for the base chunkers, `path_n` from 1 for `PageChunker` |
+| `eval.FromDir(root, eval.SplitParagraphs)` | `path#n`, or `path_chunk_n` with `eval.WithChunkID(eval.AgnoChunkID)` |
+
+`FromDirStrategy` returns the strategy's errors instead of reporting every chunk as missing. It refuses `AgenticChunker` and `SemanticChunker`: they split with a model or embeddings and do not split the same text the same way twice, so the lock would report changes that did not happen. `ChunkerFromStrategy` still works but is deprecated, because it drops the strategy's errors.
 
 ## Faithfulness
 
@@ -103,7 +112,7 @@ The lock reads the chunks with the same chunker as the indexer, from a `ChunkSou
 {"claims": [{"text": "Run make deploy", "supported": true, "chunk": "deploy.md#1"}]}
 ```
 
-The score of a case is supported claims divided by claims. A claim that cites a chunk that was not retrieved counts as unsupported. An answer with no factual claims, such as "I don't know", scores 1. A judge that returns no JSON, broken JSON or an empty response is an error, not a score.
+The score of a case is supported claims divided by claims. A claim counts as supported only when the judge cites a chunk that was in the context: one that cites a chunk that was not retrieved, or cites no chunk at all, counts as unsupported. Small judges often say "supported" without a source exactly where the answer invents things. An answer with no factual claims, such as "I don't know", scores 1. A judge that returns no JSON, broken JSON or an empty response is an error, not a score: the case is tried once more and then kept with `Error` set, as in retrieval.
 
 ```go
 f := &eval.FaithfulnessEval{
@@ -114,7 +123,7 @@ f := &eval.FaithfulnessEval{
 }
 ```
 
-Any agno model can be the judge. Use a stronger model than the one that answers when you can, for example a local Ollama model that answers and Claude Opus that judges. Claude models reject sampling parameters, so wrap them with `eval.WithoutSampling`:
+Any agno model can be the judge. Use a stronger model than the one that answers, for example qwen3.5:4b that answers and qwen3.5:9b or Claude Opus that judges. A model judging its own answers is too lenient. Claude models reject sampling parameters, so wrap them with `eval.WithoutSampling`:
 
 ```go
 claude, _ := anthropic.NewAnthropic(models.WithID("claude-opus-5-5")) // reads ANTHROPIC_API_KEY
@@ -139,7 +148,7 @@ setup:                      # how the CLI builds the components
   chunk_ids: agno           # path_chunk_n, like agno's chunkers
   retriever: { type: qdrant, host: localhost, port: 6334, collection: docs, search: hybrid }
   embedder:  { provider: ollama, model: nomic-embed-text, dimensions: 768 }
-  generator: { provider: ollama, model: llama3.1:8b }
+  generator: { provider: ollama, model: qwen3.5:4b, num_ctx: 8192 }
   judge:     { provider: anthropic, model: claude-opus-5-5 }
 
 profiles:
@@ -152,6 +161,7 @@ profiles:
       max_drop: { hit: 0.02, mrr: 0.03 }
   nightly:
     check_golden: true
+    max_error_rate: 0.1
     retrieval:
       min: { hit: 0.85, ndcg: 0.70 }
     faithfulness:
@@ -163,6 +173,9 @@ profiles:
 - `min` fails the run when a metric is below the limit.
 - `max_drop` fails the run when a metric fell more than the limit from the baseline. Only the cases both runs have are compared, so adding or removing cases does not count as a drop. A baseline taken with a different `k` is not compared.
 - `check_golden` runs the lock check first. A golden set that needs review wins over everything else: the metrics of a stale golden set are not reliable.
+- `max_error_rate` (default 0.1) is the share of cases of each evaluation that may fail after a retry, such as a judge timeout or broken JSON. They are listed in the report and left out of the metrics and of the baseline comparison. Above it the run exits with 2.
+- The result records the components that produced it: retriever, embedder, chunker, generator and judge. `max_drop` does not compare with a baseline taken with different ones, because a new judge changes the scores without the pipeline getting worse.
+- `num_ctx` sets Ollama's context window. Its default is small and it cuts long prompts silently, so the judge would score without seeing every chunk. Use the smallest window that fits the instructions, k chunks and the answer: a larger one takes more GPU memory, and on a 6 GB card 16384 already pushes a 4B model partly onto the CPU.
 
 Metric names: retrieval `hit`, `recall`, `mrr`, `ndcg`; faithfulness `score`; correctness `avg_score`.
 
@@ -192,7 +205,7 @@ agno-eval new-case "how do I roll back?"
 
 Every command takes `--suite` (default `evals/suite.yaml`), `--golden` and `--docs`. A path of `-` writes to standard output. `baseline` refuses a run that did not pass.
 
-`new-case` shows the top 10 chunks for a question and prints a case to paste into the golden set, so you mark the relevant chunks instead of typing IDs.
+`new-case` shows the top 10 chunks for a question and prints a case to paste into the golden set, with every chunk commented out: uncomment the ones that answer the question. A golden set copied from what the search returns today would always score a hit.
 
 ### In CI
 

@@ -6,6 +6,10 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+
+	"golang.org/x/text/runes"
+	"golang.org/x/text/transform"
+	"golang.org/x/text/unicode/norm"
 )
 
 // KeywordRetriever searches chunks in memory with BM25, without a
@@ -47,10 +51,11 @@ type keywordIndex struct {
 func (k *keywordIndex) Retrieve(ctx context.Context, query string, limit int) ([]Hit, error) {
 	const k1, b = 1.2, 0.75
 	n := float64(len(k.ids))
+	terms := uniq(tokenize(query))
 	var hits []Hit
 	for _, id := range k.ids {
 		score := 0.0
-		for _, t := range uniq(tokenize(query)) {
+		for _, t := range terms {
 			f := float64(k.docs[id][t])
 			if f == 0 {
 				continue
@@ -70,10 +75,18 @@ func (k *keywordIndex) Retrieve(ctx context.Context, query string, limit int) ([
 	return hits, nil
 }
 
-// tokenize lowercases and splits on anything that is not a letter or digit.
-// There is no stemming: "discount" does not match "discounts".
+// fold removes accents, so "configuração" matches "configuracao".
+var fold = transform.Chain(norm.NFD, runes.Remove(runes.In(unicode.Mn)), norm.NFC)
+
+// tokenize lowercases, removes accents and splits on anything that is not a
+// letter or digit. There is no stemming: "discount" does not match
+// "discounts".
 func tokenize(s string) []string {
-	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	folded, _, err := transform.String(fold, strings.ToLower(s))
+	if err != nil {
+		folded = strings.ToLower(s)
+	}
+	return strings.FieldsFunc(folded, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
 }
 
 func uniq(s []string) []string {

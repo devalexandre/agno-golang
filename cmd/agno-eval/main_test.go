@@ -126,9 +126,15 @@ func TestCLINewCase(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	for _, want := range []string{"Top 2 chunks", "deploy.md#", "- id: how-do-i-roll-back-a", `query: "how do I roll back a deploy?"`, "agno-eval lock"} {
+	for _, want := range []string{"Top 2 chunks", `# - { id: "deploy.md#`, "- id: how-do-i-roll-back-a", `query: "how do I roll back a deploy?"`, "agno-eval lock"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output misses %q:\n%s", want, out)
+		}
+	}
+	// Every chunk stays commented, so pasting without reading adds nothing.
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "- { id:") {
+			t.Errorf("uncommented relevant line: %q", line)
 		}
 	}
 	if code, _, _ := cli(t, "new-case"); code != eval.ExitError {
@@ -170,5 +176,83 @@ func TestSlug(t *testing.T) {
 	}
 	if slug("???") != "new-case" {
 		t.Error("empty slug")
+	}
+}
+
+// countingSource counts how many times the docs are read.
+type countingSource struct {
+	n     int
+	inner eval.ChunkSource
+}
+
+func (c *countingSource) Chunks(ctx context.Context) (map[string]string, error) {
+	c.n++
+	return c.inner.Chunks(ctx)
+}
+
+func TestKeywordRetrieverReadsOnce(t *testing.T) {
+	dir := project(t)
+	src := &countingSource{inner: eval.FromDir(filepath.Join(dir, "docs"), eval.SplitParagraphs)}
+	r := &keywordRetriever{src: src}
+	for i := 0; i < 5; i++ {
+		if _, err := r.Retrieve(context.Background(), "deploy", 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if src.n != 1 {
+		t.Errorf("docs read %d times, want 1", src.n)
+	}
+}
+
+func TestStrategyChunker(t *testing.T) {
+	project(t)
+	setup := &eval.SuiteSetup{Docs: "docs", Chunker: &eval.ChunkerSetup{Strategy: "MarkdownChunker", Size: 2000}}
+	src, err := chunkSource(setup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := src.Chunks(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := chunks["deploy.md_chunk_0"]; !ok {
+		t.Errorf("chunk IDs = %v, want the strategy's own", chunks)
+	}
+	setup.ChunkIDs = "path#n"
+	src, _ = chunkSource(setup)
+	if chunks, _ := src.Chunks(context.Background()); chunks["deploy.md#0"] == "" {
+		t.Errorf("path#n not applied: %v", chunks)
+	}
+	setup.Chunker.Strategy = "NoSuchChunker"
+	if _, err := chunkSource(setup); err == nil {
+		t.Error("unknown strategy accepted")
+	}
+}
+
+func TestModelSetupErrors(t *testing.T) {
+	if _, err := buildModel("judge", &eval.ModelSetup{Provider: "anthropic", NumCtx: 8192}); err == nil || !strings.Contains(err.Error(), "num_ctx only applies to the ollama") {
+		t.Errorf("num_ctx on anthropic = %v", err)
+	}
+	if _, err := buildModel("judge", &eval.ModelSetup{Provider: "ollama", Model: "qwen3.5:9b", NumCtx: 8192}); err != nil {
+		t.Errorf("ollama with num_ctx = %v", err)
+	}
+}
+
+func TestComponents(t *testing.T) {
+	s := &eval.SuiteSetup{
+		Retriever: &eval.RetrieverSetup{Type: "qdrant", Collection: "docs", Search: "hybrid"},
+		Embedder:  &eval.ModelSetup{Provider: "ollama", Model: "nomic-embed-text"},
+		Generator: &eval.GeneratorSetup{ModelSetup: eval.ModelSetup{Provider: "ollama", Model: "qwen3.5:4b"}},
+		Judge:     &eval.ModelSetup{Provider: "anthropic"},
+	}
+	got := components(s, eval.Profile{Faithfulness: &eval.Gate{}})
+	want := map[string]string{"retriever": "qdrant:docs:hybrid", "embedder": "ollama:nomic-embed-text", "chunker": "paragraphs", "generator": "ollama:qwen3.5:4b", "judge": "anthropic:claude-opus-5-5"}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("components[%s] = %q, want %q", k, got[k], v)
+		}
+	}
+	if _, ok := components(s, eval.Profile{Retrieval: &eval.RetrievalGate{}})["judge"]; ok {
+		t.Error("a retrieval-only profile records the judge")
 	}
 }
