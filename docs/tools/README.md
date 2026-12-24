@@ -52,7 +52,7 @@ result, err = webTool.Toolkit.Execute("WebTool_ScrapeContent", params)
 #### Security Features
 ```go
 // Default (read-only)
-fileTool := tools.NewFileTool()
+fileTool := tools.NewFileTool(false)
 
 // Enable write operations
 fileTool.EnableWrite()
@@ -61,9 +61,17 @@ fileTool.EnableWrite()
 fileToolWithWrite := tools.NewFileToolWithWrite()
 ```
 
+`NewFileTool` reads any file the process can read, `/etc/passwd` and `.env` included. When the model chooses the path, keep the tool inside one folder:
+
+```go
+fileTool, err := tools.NewFileToolInRoot("./workspace", false)
+```
+
+Paths are then relative to that folder. `..`, absolute paths and symbolic links that lead outside are refused.
+
 #### Usage Examples
 ```go
-fileTool := tools.NewFileTool()
+fileTool := tools.NewFileTool(false)
 
 // Read file
 params := map[string]interface{}{
@@ -323,7 +331,7 @@ import (
 
 // Create core tools
 webTool := tools.NewWebTool()
-fileTool := tools.NewFileTool()
+fileTool := tools.NewFileTool(false)
 mathTool := tools.NewMathTool()
 shellTool := tools.NewShellTool()
 
@@ -351,7 +359,7 @@ agent := agent.NewAgent(model)
 
 // Add core tools
 agent.AddTool(tools.NewWebTool())
-agent.AddTool(tools.NewFileTool())
+agent.AddTool(tools.NewFileTool(false))
 agent.AddTool(tools.NewMathTool())
 agent.AddTool(tools.NewShellTool())
 
@@ -553,7 +561,7 @@ func ComplexOperation(webTool *WebTool, mathTool *MathTool, fileTool *FileTool) 
 ```go
 // Problem: Write operations failing
 // Solution: Enable write permissions
-fileTool := tools.NewFileTool()
+fileTool := tools.NewFileTool(false)
 fileTool.EnableWrite()
 ```
 

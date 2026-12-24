@@ -26,6 +26,17 @@ func TestInputLengthGuardrail(t *testing.T) {
 	}
 }
 
+func TestInputLengthCountsCharacters(t *testing.T) {
+	g := NewInputLengthGuardrail(10)
+	if err := g.Check(context.Background(), strings.Repeat("ç", 10)); err != nil {
+		t.Errorf("10 accented characters fit in 10, got %v", err)
+	}
+	err := g.Check(context.Background(), strings.Repeat("日", 11))
+	if err == nil || !strings.Contains(err.Error(), "11 > 10") {
+		t.Errorf("err = %v, want the count in characters", err)
+	}
+}
+
 func TestOutputContentGuardrail(t *testing.T) {
 	g := NewOutputContentGuardrail()
 	ctx := context.Background()

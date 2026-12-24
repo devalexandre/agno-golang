@@ -11,10 +11,17 @@ import (
 	"github.com/devalexandre/agno-golang/agno/tools/toolkit"
 )
 
-// FileTool provides file system operations
+// FileTool provides file system operations.
+//
+// NewFileTool and NewFileToolWithWrite reach every path the process can: with
+// them, the model can read any file the program can read. Use NewFileToolInRoot
+// to keep the tool inside one directory.
 type FileTool struct {
 	toolkit.Toolkit
 	WriteEnabled bool // Controls whether write operations are allowed
+
+	files fileSystem // nil means the whole file system
+	root  string     // absolute path of the root directory, when there is one
 }
 
 // FileOperationResult represents the result of file operations
@@ -69,6 +76,12 @@ type SearchFileParams struct {
 
 // NewFileTool creates a new FileTool instance
 func NewFileTool(write bool) *FileTool {
+	return newFileTool(write, "")
+}
+
+// newFileTool registers the methods, with note at the end of the descriptions
+// the model reads.
+func newFileTool(write bool, note string) *FileTool {
 	ft := &FileTool{
 		WriteEnabled: write,
 	}
@@ -77,21 +90,42 @@ func NewFileTool(write bool) *FileTool {
 	ft.Toolkit.Description = "A comprehensive file system tool for reading, writing, listing, and managing files and directories. Supports text files, binary operations, directory traversal, and file search functionality. Write operations are disabled by default for security."
 
 	// Register methods
-	ft.Toolkit.Register("ReadFile", "Read content from a file", ft, ft.ReadFile, ReadFileParams{})
-	ft.Toolkit.Register("WriteFile", "Write content to a file", ft, ft.WriteFile, WriteFileParams{})
-	ft.Toolkit.Register("GetFileInfo", "Get information about a file or directory", ft, ft.GetFileInfo, FileInfoParams{})
-	ft.Toolkit.Register("ListDirectory", "List contents of a directory", ft, ft.ListDirectory, ListDirParams{})
-	ft.Toolkit.Register("SearchFiles", "Search for files matching patterns", ft, ft.SearchFiles, SearchFileParams{})
-	ft.Toolkit.Register("CreateDirectory", "Create a directory", ft, ft.CreateDirectory, FileInfoParams{})
-	ft.Toolkit.Register("DeleteFile", "Delete a file or directory", ft, ft.DeleteFile, FileInfoParams{})
+	ft.Toolkit.Register("ReadFile", "Read content from a file"+note, ft, ft.ReadFile, ReadFileParams{})
+	ft.Toolkit.Register("WriteFile", "Write content to a file"+note, ft, ft.WriteFile, WriteFileParams{})
+	ft.Toolkit.Register("GetFileInfo", "Get information about a file or directory"+note, ft, ft.GetFileInfo, FileInfoParams{})
+	ft.Toolkit.Register("ListDirectory", "List contents of a directory"+note, ft, ft.ListDirectory, ListDirParams{})
+	ft.Toolkit.Register("SearchFiles", "Search for files matching patterns"+note, ft, ft.SearchFiles, SearchFileParams{})
+	ft.Toolkit.Register("CreateDirectory", "Create a directory"+note, ft, ft.CreateDirectory, FileInfoParams{})
+	ft.Toolkit.Register("DeleteFile", "Delete a file or directory"+note, ft, ft.DeleteFile, FileInfoParams{})
 	// ft.Toolkit.Register("Base64Encode", ft, ft.base64encode, StringParams{})
 	// ft.Toolkit.Register("Base64Decode", ft, ft.base64decode, StringParams{})
 
 	return ft
 }
 
+// NewFileToolInRoot creates a FileTool that only reaches files inside dir. Paths
+// are relative to dir, and absolute paths inside it are accepted too. Anything
+// that leads outside is refused, ".." and symbolic links included.
+//
+// Files are opened through os.Root, so a link swapped between the check and the
+// use does not escape either. Hard links and mount points inside dir are not
+// restricted.
+func NewFileToolInRoot(dir string, write bool) (*FileTool, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("file tool root: %w", err)
+	}
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return nil, fmt.Errorf("file tool root: %w", err)
+	}
+	ft := newFileTool(write, " Paths are relative to the root folder of this tool; use \".\" for the folder itself.")
+	ft.files, ft.root = rootFiles{root}, abs
+	return ft, nil
+}
+
 // NewFileToolWithWrite creates a new FileTool instance with write operations enabled
-// Use this carefully as it allows file modifications
+// on the whole file system. Use this carefully as it allows file modifications
 func NewFileToolWithWrite() *FileTool {
 	ft := NewFileTool(true)
 	ft.EnableWrite()
@@ -119,6 +153,8 @@ func (ft *FileTool) ReadFile(params ReadFileParams) (interface{}, error) {
 	if params.Path == "" {
 		return nil, fmt.Errorf("file path is required")
 	}
+	params.Path = ft.resolve(params.Path)
+	files := ft.fileSystem()
 
 	// Set default max bytes
 	if params.MaxBytes <= 0 {
@@ -126,7 +162,7 @@ func (ft *FileTool) ReadFile(params ReadFileParams) (interface{}, error) {
 	}
 
 	// Check if file exists
-	info, err := os.Stat(params.Path)
+	info, err := files.Stat(params.Path)
 	if err != nil {
 		return FileOperationResult{
 			Path:      params.Path,
@@ -146,7 +182,7 @@ func (ft *FileTool) ReadFile(params ReadFileParams) (interface{}, error) {
 	}
 
 	// Open file
-	file, err := os.Open(params.Path)
+	file, err := files.OpenFile(params.Path, os.O_RDONLY, 0)
 	if err != nil {
 		return FileOperationResult{
 			Path:      params.Path,
@@ -201,6 +237,8 @@ func (ft *FileTool) WriteFile(params WriteFileParams) (interface{}, error) {
 	if params.Path == "" {
 		return nil, fmt.Errorf("file path is required")
 	}
+	params.Path = ft.resolve(params.Path)
+	files := ft.fileSystem()
 
 	if len(params.Content) == 0 {
 		return nil, fmt.Errorf("content is required")
@@ -208,7 +246,7 @@ func (ft *FileTool) WriteFile(params WriteFileParams) (interface{}, error) {
 
 	// Create directory if it doesn't exist
 	dir := filepath.Dir(params.Path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := files.MkdirAll(dir, 0755); err != nil {
 		return FileOperationResult{
 			Path:      params.Path,
 			Success:   false,
@@ -226,7 +264,7 @@ func (ft *FileTool) WriteFile(params WriteFileParams) (interface{}, error) {
 	}
 
 	// Open file for writing
-	file, err := os.OpenFile(params.Path, flags, 0644)
+	file, err := files.OpenFile(params.Path, flags, 0644)
 	if err != nil {
 		return FileOperationResult{
 			Path:      params.Path,
@@ -274,8 +312,10 @@ func (ft *FileTool) GetFileInfo(params FileInfoParams) (interface{}, error) {
 	if params.Path == "" {
 		return nil, fmt.Errorf("path is required")
 	}
+	params.Path = ft.resolve(params.Path)
+	files := ft.fileSystem()
 
-	info, err := os.Stat(params.Path)
+	info, err := files.Stat(params.Path)
 	if err != nil {
 		return FileOperationResult{
 			Path:      params.Path,
@@ -302,9 +342,11 @@ func (ft *FileTool) ListDirectory(params ListDirParams) (interface{}, error) {
 	if params.Path == "" {
 		return nil, fmt.Errorf("directory path is required")
 	}
+	params.Path = ft.resolve(params.Path)
+	files := ft.fileSystem()
 
 	// Check if path is a directory
-	info, err := os.Stat(params.Path)
+	info, err := files.Stat(params.Path)
 	if err != nil {
 		return FileOperationResult{
 			Path:      params.Path,
@@ -323,10 +365,10 @@ func (ft *FileTool) ListDirectory(params ListDirParams) (interface{}, error) {
 		}, nil
 	}
 
-	var files []map[string]interface{}
+	var found []map[string]interface{}
 
 	if params.Recursive {
-		err = filepath.Walk(params.Path, func(path string, info os.FileInfo, err error) error {
+		err = files.Walk(params.Path, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return nil // Continue walking even if there's an error
 			}
@@ -340,7 +382,7 @@ func (ft *FileTool) ListDirectory(params ListDirParams) (interface{}, error) {
 			}
 
 			relPath, _ := filepath.Rel(params.Path, path)
-			files = append(files, map[string]interface{}{
+			found = append(found, map[string]interface{}{
 				"name":     info.Name(),
 				"path":     path,
 				"rel_path": relPath,
@@ -351,7 +393,7 @@ func (ft *FileTool) ListDirectory(params ListDirParams) (interface{}, error) {
 			return nil
 		})
 	} else {
-		entries, err := os.ReadDir(params.Path)
+		entries, err := files.ReadDir(params.Path)
 		if err != nil {
 			return FileOperationResult{
 				Path:      params.Path,
@@ -372,7 +414,7 @@ func (ft *FileTool) ListDirectory(params ListDirParams) (interface{}, error) {
 
 			info, _ := entry.Info()
 			fullPath := filepath.Join(params.Path, entry.Name())
-			files = append(files, map[string]interface{}{
+			found = append(found, map[string]interface{}{
 				"name":     entry.Name(),
 				"path":     fullPath,
 				"is_dir":   entry.IsDir(),
@@ -384,8 +426,8 @@ func (ft *FileTool) ListDirectory(params ListDirParams) (interface{}, error) {
 
 	return map[string]interface{}{
 		"path":      params.Path,
-		"files":     files,
-		"count":     len(files),
+		"files":     found,
+		"count":     len(found),
 		"recursive": params.Recursive,
 		"pattern":   params.Pattern,
 		"operation": "ListDirectory",
@@ -397,6 +439,8 @@ func (ft *FileTool) SearchFiles(params SearchFileParams) (interface{}, error) {
 	if params.Path == "" {
 		return nil, fmt.Errorf("search path is required")
 	}
+	params.Path = ft.resolve(params.Path)
+	files := ft.fileSystem()
 
 	if params.Pattern == "" {
 		return nil, fmt.Errorf("search pattern is required")
@@ -404,7 +448,7 @@ func (ft *FileTool) SearchFiles(params SearchFileParams) (interface{}, error) {
 
 	var matches []map[string]interface{}
 
-	err := filepath.Walk(params.Path, func(path string, info os.FileInfo, err error) error {
+	err := files.Walk(params.Path, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil // Continue walking
 		}
@@ -425,7 +469,7 @@ func (ft *FileTool) SearchFiles(params SearchFileParams) (interface{}, error) {
 
 		// If content search is specified and it's a file
 		if params.Content != "" && !info.IsDir() {
-			content, err := os.ReadFile(path)
+			content, err := files.ReadFile(path)
 			if err == nil && strings.Contains(string(content), params.Content) {
 				matchInfo["content_match"] = true
 			} else {
@@ -471,8 +515,10 @@ func (ft *FileTool) CreateDirectory(params FileInfoParams) (interface{}, error) 
 	if params.Path == "" {
 		return nil, fmt.Errorf("directory path is required")
 	}
+	params.Path = ft.resolve(params.Path)
+	files := ft.fileSystem()
 
-	err := os.MkdirAll(params.Path, 0755)
+	err := files.MkdirAll(params.Path, 0755)
 	if err != nil {
 		return FileOperationResult{
 			Path:      params.Path,
@@ -504,9 +550,11 @@ func (ft *FileTool) DeleteFile(params FileInfoParams) (interface{}, error) {
 	if params.Path == "" {
 		return nil, fmt.Errorf("path is required")
 	}
+	params.Path = ft.resolve(params.Path)
+	files := ft.fileSystem()
 
 	// Check if path exists
-	info, err := os.Stat(params.Path)
+	info, err := files.Stat(params.Path)
 	if err != nil {
 		return FileOperationResult{
 			Path:      params.Path,
@@ -516,11 +564,20 @@ func (ft *FileTool) DeleteFile(params FileInfoParams) (interface{}, error) {
 		}, nil
 	}
 
+	if ft.root != "" && filepath.Clean(params.Path) == "." {
+		return FileOperationResult{
+			Path:      params.Path,
+			Success:   false,
+			Error:     "the root folder of the tool cannot be deleted",
+			Operation: "DeleteFile",
+		}, nil
+	}
+
 	// Use RemoveAll for directories, Remove for files
 	if info.IsDir() {
-		err = os.RemoveAll(params.Path)
+		err = files.RemoveAll(params.Path)
 	} else {
-		err = os.Remove(params.Path)
+		err = files.Remove(params.Path)
 	}
 
 	if err != nil {
