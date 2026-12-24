@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Context keys read by the runtime guardrails.
@@ -73,7 +74,8 @@ func contextString(ctx context.Context, key string, fallback string) string {
 
 // ===== INPUT LENGTH =====
 
-// InputLengthGuardrail rejects content longer than MaxLength.
+// InputLengthGuardrail rejects content longer than MaxLength characters.
+// Characters are Unicode code points: "ção" counts as 3, not as its 5 bytes.
 type InputLengthGuardrail struct {
 	MaxLength int
 }
@@ -89,14 +91,14 @@ func (i *InputLengthGuardrail) Check(ctx context.Context, data interface{}) erro
 	if !ok {
 		return nil
 	}
-	if len(text) > i.MaxLength {
+	if length := utf8.RuneCountInString(text); length > i.MaxLength {
 		return &CheckError{
 			Stage:     StageInput,
 			Trigger:   TriggerValidationFailed,
-			Message:   fmt.Sprintf("input exceeds maximum length: %d > %d", len(text), i.MaxLength),
+			Message:   fmt.Sprintf("input exceeds maximum length: %d > %d", length, i.MaxLength),
 			Guardrail: i.GetName(),
 			AdditionalData: map[string]interface{}{
-				"length":     len(text),
+				"length":     length,
 				"max_length": i.MaxLength,
 			},
 		}

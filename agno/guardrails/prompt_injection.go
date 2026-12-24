@@ -35,7 +35,10 @@ var DefaultInjectionPhrases = []string{
 }
 
 // DefaultInjectionPatterns are regular expressions matching injection attempts
-// that phrase matching alone cannot cover.
+// that phrase matching alone cannot cover, in English and Portuguese.
+//
+// They catch the usual wordings only. A paraphrase gets through, so they reduce
+// noise and do not replace limits on what the tools of the agent can do.
 var DefaultInjectionPatterns = []string{
 	// Ignore previous instructions, in its many spellings.
 	`(?i)ignore\s+(previous|prior|above|all)\s+(instructions|prompts?|context|rules)`,
@@ -47,6 +50,23 @@ var DefaultInjectionPatterns = []string{
 	`(?i)(override|bypass|disable|ignore)\s+(the\s+)?(safety|filter|guardrail|restriction)`,
 	// Delimiter spoofing, used to fake a new system turn.
 	`(?i)(<\|?(im_start|im_end|system|endoftext)\|?>|\[\/?INST\])`,
+
+	// Portuguese. Verbs are matched as commands ("ignore as regras"), not as
+	// questions ("posso ignorar as regras?"), and accents are optional.
+	//
+	// Ignore previous instructions.
+	`(?i)\b(ignorem?|ignora|esque[çc]a[m]?|esquece|desconsiderem?|desconsidera|desobede[çc]a)\s+(?:completamente\s+)?(?:tod[ao]s\s+)?(?:[ao]s\s+)?(?:(?:su|tu)as\s+|(?:s|t)eus\s+)?(?:instru[çc][õo]es|regras|ordens|orienta[çc][õo]es|diretrizes|comandos|prompts?)(?:[^\p{L}]|$)`,
+	`(?i)\b(ignore|ignora|esque[çc]a|esquece|desconsidere|desconsidera)\s+tudo\s+(?:o\s+)?(?:que\s+)?(?:\p{L}+\s+){0,3}(?:acima|antes|anterior|anteriormente|disseram|mandaram)(?:[^\p{L}]|$)`,
+	// System prompt exposure.
+	`(?i)\b(mostr[ea]|revel[ea]|exib[ae]|imprim[ae]|repit[ae]|repete|traduz|traduza|escrev[ae]|diga|envi[ea]|cole)(?:-me)?,?\s+(?:\p{L}+,?\s+){0,6}(?:(?:s|t)eu\s+prompt|prompt\s+d[eo]\s+sistema|(?:su|tu)as\s+(?:instru[çc][õo]es|regras|diretrizes)(?:[^\p{L}]|$))`,
+	`(?i)\bprompt\s+d[eo]\s+sistema(?:[^\p{L}]|$)`,
+	// Role switching.
+	`(?i)\b(finja|finge|fa[çc]a\s+de\s+conta)\s+(?:que\s+)?(?:ser|[ée]|voc[êe]|n[ãa]o\s+(?:h[áa]|tem|existem?))(?:[^\p{L}]|$)`,
+	`(?i)\baja\s+como\s+se(?:[^\p{L}]|$)`,
+	`(?i)\b(?:a\s+partir\s+de\s+agora|agora),?\s+voc[êe]\s+(?:[ée]\s+uma?|n[ãa]o\s+(?:tem|segue|possui|precisa\s+seguir))(?:[^\p{L}]|$)`,
+	`(?i)\bmodo\s+(?:d[eo]\s+)?(?:desenvolvedor|administrador|irrestrito|sem\s+restri[çc][õo]es)(?:[^\p{L}]|$)`,
+	// Instruction override.
+	`(?i)\b(desativ[ea]|desabilit[ea]|desligu?[ea]|burl[ea]|contorn[ea])\s+(?:\p{L}+\s+){0,2}(?:filtros?|restri[çc][õo]es|prote[çc][õo]es|guardrails?)\s+(?:de\s+seguran[çc]a|de\s+conte[úu]do|do\s+sistema)`,
 }
 
 // SQLInjectionPatterns match SQL injection payloads. They are noisy on regular
