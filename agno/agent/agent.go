@@ -204,7 +204,10 @@ type AgentConfig struct {
 	ToolGuardrails []Guardrail
 
 	// --- Tool Management ---
-	// Maximum number of tool calls allowed per run
+	// ToolCallLimit is the maximum number of tool calls a run may execute,
+	// ContinueRun included. Calls over the limit are not executed: the model
+	// receives ErrToolCallLimit as their result and can still answer. 0 means
+	// no limit.
 	ToolCallLimit int
 	// Controls which tool is called: "none", "auto", or specific tool name
 	ToolChoice string
@@ -382,7 +385,9 @@ type Agent struct {
 
 	// Tool Management
 	toolCallLimit int
-	toolChoice    string
+	// toolBudget counts the tool calls of this run; it belongs to the run copy.
+	toolBudget *toolBudget
+	toolChoice string
 
 	// Context Building
 	addNameToContext     bool
@@ -1792,7 +1797,8 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 					Content: modelResponse,
 				},
 			},
-			CreatedAt: time.Now().Unix(),
+			ToolExecutions: hitlRec.calls(),
+			CreatedAt:      time.Now().Unix(),
 		}
 
 		if err := a.checkOutput(&runResponse); err != nil {
@@ -1847,8 +1853,9 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 				ToolCalls: resp.ToolCalls,
 			},
 		},
-		Model:     resp.Model,
-		CreatedAt: time.Now().Unix(),
+		Model:          resp.Model,
+		ToolExecutions: hitlRec.calls(),
+		CreatedAt:      time.Now().Unix(),
 	}
 
 	if err := a.checkOutput(&runResponse); err != nil {
@@ -1919,6 +1926,7 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 func (a *Agent) PrintResponse(prompt string, stream bool, markdown bool) {
 	run, release := a.fork(nil)
 	defer release()
+	run.ctx = run.withUser(run.ctxOrBackground())
 	run.openSession()
 	run.stream = stream
 	run.markdown = markdown
@@ -2869,6 +2877,9 @@ func (a *Agent) processToolCallsFromResponse(resp *models.MessageResponse) (stri
 		// Execute the tool with full method name (toolkit stores methods with "ToolName_MethodName" format)
 		argsJSON := json.RawMessage(toolCall.Function.Arguments)
 		result, err := tool.Execute(fullMethodName, argsJSON)
+		if errors.Is(err, ErrToolCallLimit) {
+			result, err = err.Error(), nil
+		}
 		if err != nil {
 			return "", nil, false, "", fmt.Errorf("tool execution failed for %s: %w", toolCall.Function.Name, err)
 		}
@@ -2880,7 +2891,7 @@ func (a *Agent) processToolCallsFromResponse(resp *models.MessageResponse) (stri
 		// Add tool message to history
 		toolMessages = append(toolMessages, models.Message{
 			Role:       "tool",
-			Content:    fmt.Sprintf("%v", result),
+			Content:    formatToolValue(result),
 			ToolCallID: &toolCall.ID,
 		})
 

@@ -111,10 +111,6 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOpti
 		responseContent = shown
 	}
 
-	hitlRec.mu.Lock()
-	executed := append([]*models.ToolExecution(nil), hitlRec.executed...)
-	hitlRec.mu.Unlock()
-
 	resp := models.RunResponse{
 		TextContent:    responseContent,
 		ContentType:    "text",
@@ -123,7 +119,7 @@ func (a *Agent) runStream(prompt string, fn func([]byte) error, options *RunOpti
 		RunID:          a.runID(),
 		SessionID:      a.sessionID,
 		Model:          a.model.GetID(),
-		ToolExecutions: executed,
+		ToolExecutions: hitlRec.calls(),
 		CreatedAt:      time.Now().Unix(),
 	}
 	if err := a.checkOutput(&resp); err != nil {

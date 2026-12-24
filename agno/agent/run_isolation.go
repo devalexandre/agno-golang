@@ -46,6 +46,7 @@ func (a *Agent) fork(options *RunOptions) (*Agent, func()) {
 		run.model = &metricsModel{AgnoModelInterface: mm.AgnoModelInterface, agent: &run, modelType: mm.modelType}
 	}
 	run.rebindTools(a)
+	run.bindRunTools()
 
 	var release func()
 	run.session, release = a.shared.sessions.acquire(run.sessionID, run.userID)
@@ -78,6 +79,8 @@ func (a *Agent) rebindTools(from *Agent) {
 func (a *Agent) rebindTool(t toolkit.Tool, from *Agent, ownFS map[*fs.Tools]bool) toolkit.Tool {
 	inner := func(t toolkit.Tool) toolkit.Tool { return a.rebindTool(t, from, ownFS) }
 	switch v := t.(type) {
+	case *runTool:
+		return inner(v.Tool)
 	case *ToolWrapper:
 		if v.agent == from {
 			return &ToolWrapper{Tool: inner(v.Tool), agent: a}

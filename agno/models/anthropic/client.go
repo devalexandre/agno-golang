@@ -68,14 +68,25 @@ func (c *Client) buildParams(messages []models.Message, callOptions *models.Call
 	var system []sdk.TextBlockParam
 	var msgs []sdk.MessageParam
 
-	for _, m := range messages {
+	for i := 0; i < len(messages); i++ {
+		m := messages[i]
 		switch m.Role {
 		case models.TypeSystemRole:
 			system = append(system, sdk.TextBlockParam{Text: m.Content})
 		case models.TypeAssistantRole:
-			if m.Content != "" {
-				msgs = append(msgs, sdk.NewAssistantMessage(sdk.NewTextBlock(m.Content)))
+			// The tool messages that follow answer the calls of this one.
+			end := i + 1
+			for len(m.ToolCalls) > 0 && end < len(messages) && messages[end].Role == models.TypeToolRole {
+				end++
 			}
+			assistant, answers := toolTurn(m, messages[i+1:end])
+			if len(assistant) > 0 {
+				msgs = append(msgs, sdk.NewAssistantMessage(assistant...))
+			}
+			if len(answers) > 0 {
+				msgs = append(msgs, sdk.NewUserMessage(answers...))
+			}
+			i = end - 1
 		default: // user and tool roles are mapped to user blocks
 			if blocks := userBlocks(m); len(blocks) > 0 {
 				msgs = append(msgs, sdk.NewUserMessage(blocks...))
@@ -173,8 +184,10 @@ func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Mes
 		return nil, err
 	}
 
-	// Tool-use loop: keep resolving tool calls until the model returns a final turn.
-	for resp.StopReason == sdk.StopReasonToolUse {
+	// Tool-use loop: keep resolving tool calls until the model returns a final
+	// turn. After the last allowed round it may no longer call tools, so it
+	// answers in text.
+	for round := 1; resp.StopReason == sdk.StopReasonToolUse && round <= maxToolRounds; round++ {
 		params.Messages = append(params.Messages, resp.ToParam())
 
 		var calls []sdk.ContentBlockUnion
@@ -196,7 +209,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Mes
 			}
 
 			result, execErr := toolkit.SafeExecute(tool, block.Name, block.Input)
-			content := fmt.Sprintf("%v", result)
+			content := toolText(result)
 			isErr := false
 			if execErr != nil {
 				content = execErr.Error()
@@ -210,6 +223,10 @@ func (c *Client) CreateChatCompletion(ctx context.Context, messages []models.Mes
 		})
 
 		params.Messages = append(params.Messages, sdk.NewUserMessage(toolResults...))
+		if round == maxToolRounds {
+			none := sdk.NewToolChoiceNoneParam()
+			params.ToolChoice = sdk.ToolChoiceUnionParam{OfNone: &none}
+		}
 
 		resp, err = c.sdkClient.Messages.New(ctx, params)
 		if err != nil {

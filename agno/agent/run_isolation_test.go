@@ -281,10 +281,14 @@ func TestRebindKeepsWrappersAndCallerTools(t *testing.T) {
 		t.Fatalf("run has %d tools, agent %d", len(run.tools), len(a.tools))
 	}
 	for i := range run.tools {
-		if fmt.Sprintf("%T", run.tools[i]) != fmt.Sprintf("%T", a.tools[i]) {
-			t.Errorf("tool %d changed type: %T -> %T", i, a.tools[i], run.tools[i])
+		bound, ok := run.tools[i].(*runTool)
+		if !ok || bound.agent != run {
+			t.Fatalf("tool %d of the run is not a runTool of this run: %T", i, run.tools[i])
 		}
-		if run.tools[i] == a.tools[i] {
+		if fmt.Sprintf("%T", bound.Tool) != fmt.Sprintf("%T", a.tools[i]) {
+			t.Errorf("tool %d changed type: %T -> %T", i, a.tools[i], bound.Tool)
+		}
+		if bound.Tool == a.tools[i] {
 			t.Errorf("tool %d (%s) still belongs to the agent", i, a.tools[i].GetName())
 		}
 		if len(run.tools[i].GetMethods()) != len(a.tools[i].GetMethods()) {
