@@ -110,15 +110,42 @@ func TestLoopDetectionGuardrail(t *testing.T) {
 		t.Errorf("unexpected trigger: %v", err)
 	}
 
-	// The counter resets after the failure and can be reset explicitly.
-	if err := g.Check(ctx, nil); err != nil {
-		t.Errorf("the counter must reset after a failure, got %v", err)
+	// The run stays rejected, and others are not affected, until the reset.
+	if err := g.Check(ctx, nil); err == nil {
+		t.Error("a run over its budget must stay rejected")
+	}
+	if err := g.Check(context.WithValue(context.Background(), RunIDKey, "run-2"), nil); err != nil {
+		t.Errorf("another run must have its own budget, got %v", err)
 	}
 	g.ResetLoopCounter("run-1")
 	for i := 0; i < 3; i++ {
 		if err := g.Check(ctx, nil); err != nil {
 			t.Fatalf("iteration %d must pass after the reset, got %v", i+1, err)
 		}
+	}
+}
+
+// Without a run ID nobody could reset the shared counter, so it starts over.
+func TestLoopDetectionWithoutRunID(t *testing.T) {
+	g := NewLoopDetectionGuardrail(1)
+	for i, rejected := range []bool{false, true, false, true} {
+		if err := g.Check(context.Background(), nil); (err != nil) != rejected {
+			t.Errorf("check %d: err = %v, want rejected = %v", i+1, err, rejected)
+		}
+	}
+}
+
+func TestPerRunForgetsIdleRuns(t *testing.T) {
+	var p perRun[int]
+	start := time.Now()
+	p.get("old", start).value = 7
+	p.get("busy", start).value = 3
+	p.get("busy", start.Add(50*time.Minute))
+	if got := p.get("busy", start.Add(70*time.Minute)).value; got != 3 {
+		t.Errorf("the run in use lost its value: %d", got)
+	}
+	if _, ok := p.entries["old"]; ok {
+		t.Error("the idle run is still there")
 	}
 }
 

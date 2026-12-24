@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/devalexandre/agno-golang/agno/agent"
+	"github.com/devalexandre/agno-golang/agno/guardrails"
 	"github.com/devalexandre/agno-golang/agno/models"
 	"github.com/devalexandre/agno-golang/agno/models/ollama"
 )
@@ -32,9 +33,13 @@ func main() {
 	// Create loop detection guardrail (max 5 iterations)
 	loopDetectionGuardrail := agent.NewLoopDetectionGuardrail(5)
 
+	// The runs below are iterations of one loop, so they share a run ID. Without
+	// it each run would be counted on its own.
+	runID := "run123"
+
 	// Create agent with loop detection
 	ag, err := agent.NewAgent(agent.AgentConfig{
-		Context:         ctx,
+		Context:         context.WithValue(ctx, guardrails.RunIDKey, runID),
 		Model:           model,
 		Name:            "Loop Detection Agent",
 		Instructions:    "You are a helpful assistant.",
@@ -48,7 +53,6 @@ func main() {
 	fmt.Println("✓ Agent with loop detection created (max 5 iterations)\n")
 
 	// Test: Simulate iterations
-	runID := "run123"
 	for i := 1; i <= 7; i++ {
 		fmt.Printf("Iteration %d: ", i)
 		prompt := fmt.Sprintf("Iteration %d", i)
