@@ -155,6 +155,12 @@ ag, err := agent.NewAgent(agent.AgentConfig{
 loopDetectionGuardrail.ResetLoopCounter("run123")
 ```
 
+The run ID in the context makes several `Run` calls count as one loop. Without it, each run has its own counter. To limit the tool calls inside a run, use the guardrail in `ToolGuardrails`, with no run ID in the context:
+
+```go
+ToolGuardrails: []agent.Guardrail{agent.NewLoopDetectionGuardrail(5)},
+```
+
 ### Example 5: Complete Security Setup
 
 ```go

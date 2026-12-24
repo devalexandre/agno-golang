@@ -93,10 +93,16 @@ func (a *Agent) bindRunTools() {
 	}
 }
 
-// withUser puts the run's user where guardrails look for it.
-func (a *Agent) withUser(ctx context.Context) context.Context {
-	if a.userID == "" {
+// withRunIdentity puts the run's user, ID and session where guardrails look for
+// them. A run ID the caller put in AgentConfig.Context is kept, with everything
+// counted under it: it may group several runs.
+func (a *Agent) withRunIdentity(ctx context.Context, runID string) context.Context {
+	if a.userID != "" {
+		ctx = context.WithValue(ctx, guardrails.UserIDKey, a.userID)
+	}
+	if id, ok := ctx.Value(guardrails.RunIDKey).(string); ok && id != "" {
 		return ctx
 	}
-	return context.WithValue(ctx, guardrails.UserIDKey, a.userID)
+	ctx = context.WithValue(ctx, guardrails.RunIDKey, runID)
+	return context.WithValue(ctx, guardrails.SessionIDKey, a.sessionID)
 }

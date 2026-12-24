@@ -1926,7 +1926,7 @@ func (a *Agent) run(input interface{}, options *RunOptions) (models.RunResponse,
 func (a *Agent) PrintResponse(prompt string, stream bool, markdown bool) {
 	run, release := a.fork(nil)
 	defer release()
-	run.ctx = run.withUser(run.ctxOrBackground())
+	run.ctx = run.withRunIdentity(run.ctxOrBackground(), uuid.New().String())
 	run.openSession()
 	run.stream = stream
 	run.markdown = markdown

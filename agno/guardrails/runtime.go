@@ -15,7 +15,50 @@ const (
 	UserIDKey = "user_id"
 	// RunIDKey is the context key holding the run identifier.
 	RunIDKey = "run_id"
+	// SessionIDKey is the context key holding the session identifier.
+	SessionIDKey = "session_id"
 )
+
+// idleRunTTL is how long the guardrails that count per run or session remember
+// one that is no longer used.
+const idleRunTTL = time.Hour
+
+// perRun keeps a value per run or session and forgets the idle ones, so that a
+// long-lived agent does not accumulate them. The caller does the locking.
+type perRun[T any] struct {
+	entries   map[string]*perRunEntry[T]
+	lastSweep time.Time
+}
+
+type perRunEntry[T any] struct {
+	value    T
+	lastUsed time.Time
+}
+
+// get returns the entry of id, creating it when there is none.
+func (p *perRun[T]) get(id string, now time.Time) *perRunEntry[T] {
+	if now.Sub(p.lastSweep) > idleRunTTL {
+		for key, entry := range p.entries {
+			if now.Sub(entry.lastUsed) > idleRunTTL {
+				delete(p.entries, key)
+			}
+		}
+		p.lastSweep = now
+	}
+	entry, ok := p.entries[id]
+	if !ok {
+		if p.entries == nil {
+			p.entries = map[string]*perRunEntry[T]{}
+		}
+		entry = &perRunEntry[T]{}
+		p.entries[id] = entry
+	}
+	entry.lastUsed = now
+	return entry
+}
+
+// noRunID is the key of the checks made without a run ID.
+const noRunID = "default"
 
 // contextString reads a string value from the context, falling back to a default.
 func contextString(ctx context.Context, key string, fallback string) string {
@@ -214,11 +257,19 @@ func (r *RateLimitGuardrail) GetDescription() string {
 
 // ===== LOOP DETECTION =====
 
-// LoopDetectionGuardrail rejects runs exceeding an iteration budget, keyed by the
-// RunIDKey context value.
+// LoopDetectionGuardrail rejects runs exceeding an iteration budget. Each check
+// is one iteration of the run named by the RunIDKey context value.
+//
+// The agent fills that value with the ID of each run, so as a tool guardrail it
+// limits the tool calls of a run. An input guardrail is checked once per run:
+// to limit how many times a loop of yours runs the agent, put your own RunIDKey
+// in AgentConfig.Context, and it is used instead.
+//
+// A run over its budget stays rejected until ResetLoopCounter. Without a run ID
+// all checks share one counter, which starts over after a rejection.
 type LoopDetectionGuardrail struct {
 	maxIterations int
-	iterationMap  map[string]int
+	iterations    perRun[int]
 	mu            sync.Mutex
 }
 
@@ -226,22 +277,24 @@ type LoopDetectionGuardrail struct {
 func NewLoopDetectionGuardrail(maxIterations int) *LoopDetectionGuardrail {
 	return &LoopDetectionGuardrail{
 		maxIterations: maxIterations,
-		iterationMap:  make(map[string]int),
 	}
 }
 
 // Check counts the iteration and rejects the run when the budget is exceeded.
 func (l *LoopDetectionGuardrail) Check(ctx context.Context, data interface{}) error {
-	runID := contextString(ctx, RunIDKey, "default")
+	runID := contextString(ctx, RunIDKey, noRunID)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	iterations := l.iterationMap[runID] + 1
-	l.iterationMap[runID] = iterations
+	entry := l.iterations.get(runID, time.Now())
+	entry.value++
+	iterations := entry.value
 
 	if iterations > l.maxIterations {
-		delete(l.iterationMap, runID)
+		if runID == noRunID {
+			delete(l.iterations.entries, runID)
+		}
 		return &CheckError{
 			Stage:     StageInput,
 			Trigger:   TriggerLoopDetected,
@@ -269,17 +322,18 @@ func (l *LoopDetectionGuardrail) GetDescription() string {
 func (l *LoopDetectionGuardrail) ResetLoopCounter(runID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.iterationMap, runID)
+	delete(l.iterations.entries, runID)
 }
 
 // ===== SEMANTIC SIMILARITY =====
 
 // SemanticSimilarityGuardrail rejects outputs that repeat recent outputs of the
-// same run, keyed by the RunIDKey context value.
+// same session, keyed by the SessionIDKey context value, which the agent fills,
+// or by RunIDKey when there is no session.
 type SemanticSimilarityGuardrail struct {
 	maxSimilarity float64
 	historySize   int
-	history       map[string][]string
+	history       perRun[[]string]
 	mu            sync.Mutex
 }
 
@@ -288,22 +342,22 @@ func NewSemanticSimilarityGuardrail(maxSimilarity float64) *SemanticSimilarityGu
 	return &SemanticSimilarityGuardrail{
 		maxSimilarity: maxSimilarity,
 		historySize:   5,
-		history:       make(map[string][]string),
 	}
 }
 
-// Check rejects content too similar to a recent output of the same run.
+// Check rejects content too similar to a recent output of the same session.
 func (s *SemanticSimilarityGuardrail) Check(ctx context.Context, data interface{}) error {
 	text, ok := ExtractText(data)
 	if !ok {
 		return nil
 	}
-	runID := contextString(ctx, RunIDKey, "default")
+	id := contextString(ctx, SessionIDKey, contextString(ctx, RunIDKey, noRunID))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	history := s.history[runID]
+	entry := s.history.get(id, time.Now())
+	history := entry.value
 	for _, previous := range history {
 		similarity := StringSimilarity(text, previous)
 		if similarity > s.maxSimilarity {
@@ -324,7 +378,7 @@ func (s *SemanticSimilarityGuardrail) Check(ctx context.Context, data interface{
 	if len(history) > s.historySize {
 		history = history[len(history)-s.historySize:]
 	}
-	s.history[runID] = history
+	entry.value = history
 	return nil
 }
 
@@ -336,11 +390,12 @@ func (s *SemanticSimilarityGuardrail) GetDescription() string {
 	return fmt.Sprintf("Detects repetitive outputs with similarity > %.2f", s.maxSimilarity)
 }
 
-// ResetHistory clears the output history of a run.
-func (s *SemanticSimilarityGuardrail) ResetHistory(runID string) {
+// ResetHistory clears the output history of a session, or of a run when there
+// is no session.
+func (s *SemanticSimilarityGuardrail) ResetHistory(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.history, runID)
+	delete(s.history.entries, id)
 }
 
 // StringSimilarity returns a character overlap ratio between two strings, in [0, 1].

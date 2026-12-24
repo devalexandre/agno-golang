@@ -157,3 +157,60 @@ func TestRateLimitCountsEachUser(t *testing.T) {
 		t.Errorf("second request of ana: err = %v, want a rate limit naming the user", err)
 	}
 }
+
+func TestLoopDetectionCountsEachRun(t *testing.T) {
+	// As a tool guardrail it limits the calls of a run, and the next run starts
+	// afresh.
+	tool := newOpsTool(nil)
+	a := newHITLAgent(t, &toolCallingModel{planned: lookups(6)}, tool, func(c *AgentConfig) {
+		c.ToolGuardrails = []Guardrail{NewLoopDetectionGuardrail(2)}
+	})
+	for run := 1; run <= 2; run++ {
+		if _, err := a.Run("look bob up"); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(tool.called()); got != 2*run {
+			t.Errorf("run %d: %d calls executed in all, want %d", run, got, 2*run)
+		}
+	}
+
+	// As an input guardrail it does not add up runs that have nothing to do
+	// with each other...
+	loop := NewLoopDetectionGuardrail(2)
+	config := func(c *AgentConfig) { c.InputGuardrails = []Guardrail{loop} }
+	a = newHITLAgent(t, &toolCallingModel{}, newOpsTool(nil), config)
+	for i := 0; i < 5; i++ {
+		if _, err := a.Run("hi"); err != nil {
+			t.Fatalf("run %d: %v", i+1, err)
+		}
+	}
+
+	// ...unless the caller gave them one run ID.
+	a = newHITLAgent(t, &toolCallingModel{}, newOpsTool(nil), func(c *AgentConfig) {
+		config(c)
+		c.Context = context.WithValue(context.Background(), guardrails.RunIDKey, "my-loop")
+	})
+	for i, rejected := range []bool{false, false, true, true} {
+		if _, err := a.Run("hi"); (err != nil) != rejected {
+			t.Errorf("iteration %d: err = %v, want rejected = %v", i+1, err, rejected)
+		}
+	}
+	loop.ResetLoopCounter("my-loop")
+	if _, err := a.Run("hi"); err != nil {
+		t.Errorf("after the reset: %v", err)
+	}
+}
+
+func TestSemanticSimilarityComparesWithinTheSession(t *testing.T) {
+	a := newHITLAgent(t, &toolCallingModel{}, newOpsTool(nil), func(c *AgentConfig) {
+		c.OutputGuardrails = []Guardrail{NewSemanticSimilarityGuardrail(0.9)}
+	})
+	for _, session := range []string{"s1", "s2"} {
+		if _, err := a.Run("hi", WithSessionID(session)); err != nil {
+			t.Errorf("first answer of %s: %v", session, err)
+		}
+	}
+	if _, err := a.Run("hi", WithSessionID("s1")); err == nil {
+		t.Error("the repeated answer of s1 was accepted")
+	}
+}

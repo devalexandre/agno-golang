@@ -234,7 +234,7 @@ func exampleLoopDetection() {
 
 	// Create agent with loop detection
 	ag, err := agent.NewAgent(agent.AgentConfig{
-		Context:         ctx,
+		Context:         context.WithValue(ctx, "run_id", "run123"), // the runs below share one counter
 		Model:           model,
 		Name:            "Loop Detection Agent",
 		Instructions:    "You are a helpful assistant.",
@@ -247,8 +247,6 @@ func exampleLoopDetection() {
 	fmt.Println("✓ Agent with loop detection created (max 5 iterations)")
 
 	// Test: Simulate iterations
-	_ = context.WithValue(ctx, "run_id", "run123")
-
 	for i := 1; i <= 7; i++ {
 		fmt.Printf("\nIteration %d: ", i)
 		prompt := fmt.Sprintf("Iteration %d", i)
