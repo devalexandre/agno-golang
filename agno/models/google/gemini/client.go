@@ -306,6 +306,13 @@ func toToolCalls(calls []*genai.FunctionCall) []tools.ToolCall {
 	return out
 }
 
+// noSignature stands for the thought signature of a function call that is
+// replayed from agno messages, which do not carry the original one (a run
+// resumed by ContinueRun, history of another provider). Gemini 3 answers 400
+// ("Function call is missing a thought_signature") when the first call of a
+// turn has none, and accepts this value in its place.
+const noSignature = "skip_thought_signature_validator"
+
 // toContents turns the conversation into Gemini contents. The assistant is the
 // "model" role; its tool calls become function calls, and the tool messages
 // that answer them become function responses, together in one user turn.
@@ -337,11 +344,15 @@ func toContents(messages []models.Message) []*genai.Content {
 			if msg.Content != "" {
 				parts = append(parts, &genai.Part{Text: msg.Content})
 			}
-			for _, tc := range msg.ToolCalls {
+			for i, tc := range msg.ToolCalls {
 				var args map[string]any
 				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 				names[tc.ID] = tc.Function.Name
-				parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: tc.ID, Name: tc.Function.Name, Args: args}})
+				part := &genai.Part{FunctionCall: &genai.FunctionCall{ID: tc.ID, Name: tc.Function.Name, Args: args}}
+				if i == 0 {
+					part.ThoughtSignature = []byte(noSignature)
+				}
+				parts = append(parts, part)
 			}
 			if len(parts) == 0 {
 				parts = append(parts, &genai.Part{Text: ""})

@@ -106,7 +106,7 @@ func (a *Agent) executeRun(parent context.Context, options *RunOptions, fn func(
 	run.currentRun = state
 	runCtx, untrack := run.trackRun(runID, parent)
 	defer untrack()
-	run.ctx = runCtx
+	run.ctx = run.withUser(runCtx)
 
 	finish := func(resp models.RunResponse) models.RunResponse {
 		if resp.RunID == "" {

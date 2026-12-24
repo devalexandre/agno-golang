@@ -571,7 +571,7 @@ The agent supports:
 - input, output, and tool guardrails;
 - prompt-injection protection, input length limits, rate limiting, loop detection, and semantic similarity checks;
 - `PreHooks`, `PostHooks`, `ToolBeforeHooks`, and `ToolAfterHooks`;
-- `ToolCallLimit`, `ToolChoice`, retries, and exponential backoff;
+- `ToolCallLimit` (calls over the limit are not executed and the model is told so), `ToolChoice`, retries, and exponential backoff;
 - `FileTool` with writes disabled by default;
 - separate shell/OS tools, which should be used with a clear policy in production environments.
 

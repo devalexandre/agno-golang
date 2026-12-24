@@ -79,6 +79,8 @@ type pausedRun struct {
 	CreatedAt    int64                    `json:"created_at"`
 	// AddHistory keeps the run's effective history setting for ContinueRun.
 	AddHistory *bool `json:"add_history,omitempty"`
+	// ToolCalls is what the run already used of its tool call limit.
+	ToolCalls int64 `json:"tool_calls,omitempty"`
 }
 
 // hitlTool intercepts calls to methods with HITL flags.
@@ -90,7 +92,8 @@ type hitlTool struct {
 // Unwrap returns the wrapped tool.
 func (h *hitlTool) Unwrap() toolkit.Tool { return h.Tool }
 
-// Execute pauses on HITL methods and records every other call.
+// Execute pauses on HITL methods and honours the stop-after and show-result
+// flags of the others. runTool records the calls.
 func (h *hitlTool) Execute(methodName string, input json.RawMessage) (interface{}, error) {
 	m, ok := h.Tool.GetMethods()[methodName]
 	rec := h.agent.currentHITL()
@@ -113,17 +116,11 @@ func (h *hitlTool) Execute(methodName string, input json.RawMessage) (interface{
 	if rec == nil {
 		return result, err
 	}
-	te := newToolExecution(methodName, input, m)
-	te.RequiresConfirmation, te.RequiresUserInput, te.ExternalExecutionRequired = false, false, false
 	res := formatToolValue(result)
 	if err != nil {
 		res = fmt.Sprintf("Error executing tool: %v", err)
-		te.ToolCallError = true
 	}
-	te.Result = &res
-	te.StopAfterToolCall = m.StopAfterCall
 	rec.mu.Lock()
-	rec.executed = append(rec.executed, te)
 	if m.ShowResult {
 		rec.shown = append(rec.shown, res)
 	}
@@ -314,6 +311,7 @@ func (a *Agent) pauseRun(prompt string, messages []models.Message, executed, pau
 	addHistory := a.addHistoryToMessages
 	st := &pausedRun{
 		AddHistory:   &addHistory,
+		ToolCalls:    a.toolBudget.used.Load(),
 		RunID:        runID,
 		SessionID:    a.sessionID,
 		UserID:       a.userID,
@@ -842,6 +840,7 @@ func (a *Agent) continueRun(st *pausedRun, given []*models.RunRequirement) (mode
 	if a.currentRun != nil {
 		a.currentRun.prompt = st.Prompt
 	}
+	a.toolBudget.used.Store(st.ToolCalls)
 
 	// Apply the caller's resolutions.
 	for _, g := range given {
@@ -969,7 +968,12 @@ func (a *Agent) isDynamicUserInput(name string) bool {
 func (a *Agent) executeResolvedCall(te *models.ToolExecution) string {
 	for _, t := range a.tools {
 		inner := t
-		if h, ok := t.(*hitlTool); ok {
+		// The call spent its share of the limit when the run paused, and it is
+		// already in the list of calls.
+		if r, ok := inner.(*runTool); ok {
+			inner = r.Tool
+		}
+		if h, ok := inner.(*hitlTool); ok {
 			inner = h.Tool
 		}
 		if _, ok := inner.GetMethods()[te.ToolName]; !ok {
@@ -1021,7 +1025,7 @@ func (a *Agent) resumeModelLoop(st *pausedRun, messages []models.Message) (model
 		content = shown + "\n\n" + content
 	}
 	a.deletePausedRun(st)
-	out, err := a.completeHITLRun(st.Prompt, content, messages, resp.Model, st.Tools, st.Requirements)
+	out, err := a.completeHITLRun(st.Prompt, content, messages, resp.Model, append(st.Tools, rec.calls()...), st.Requirements)
 	if err == nil && a.approvalStore != nil {
 		if _, uerr := a.approvalStore.UpdateRunStatus(a.ctx, st.RunID, models.RunStatusCompleted); uerr != nil {
 			log.Printf("Warning: error updating approval run status: %v", uerr)

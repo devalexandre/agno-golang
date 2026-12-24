@@ -12,7 +12,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -431,7 +433,10 @@ func ExtractText(data interface{}) (string, bool) {
 	case fmt.Stringer:
 		return v.String(), true
 	case map[string]interface{}:
-		return textFromMap(v)
+		if text, ok := textFromMap(v); ok {
+			return text, true
+		}
+		return textFromToolCall(v)
 	case map[string]string:
 		generic := make(map[string]interface{}, len(v))
 		for key, value := range v {
@@ -453,6 +458,47 @@ func textFromMap(m map[string]interface{}) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// textFromToolCall returns what a tool guardrail should inspect in the data of
+// a tool call: the method name and the argument values, one per line. Argument
+// names are left out, so that a parameter called "token" is not taken for a
+// leaked credential.
+func textFromToolCall(m map[string]interface{}) (string, bool) {
+	arguments, ok := m["arguments"]
+	if !ok {
+		return "", false
+	}
+	var parts []string
+	for _, key := range []string{"tool_name", "method_name"} {
+		if name, ok := m[key].(string); ok && name != "" {
+			parts = append(parts, name)
+		}
+	}
+	if len(parts) == 0 {
+		return "", false // not a tool call
+	}
+	parts = appendValues(parts, arguments)
+	return strings.Join(parts, "\n"), true
+}
+
+// appendValues appends the leaves of a decoded JSON value, in a stable order.
+func appendValues(parts []string, value interface{}) []string {
+	switch v := value.(type) {
+	case nil:
+		return parts
+	case map[string]interface{}:
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			parts = appendValues(parts, v[key])
+		}
+		return parts
+	case []interface{}:
+		for _, item := range v {
+			parts = appendValues(parts, item)
+		}
+		return parts
+	}
+	return append(parts, fmt.Sprint(value))
 }
 
 // textFromValue walks pointers, interfaces and structs looking for a textual field.

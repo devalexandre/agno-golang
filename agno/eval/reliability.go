@@ -223,9 +223,25 @@ func (e *ReliabilityEval) argumentsMatch(actualCalls []tools.ToolCall, toolName 
 	return true
 }
 
-// collectToolCalls gathers every tool call found in the messages of the given run response.
+// collectToolCalls gathers the tool calls of the given run response. The
+// executions the agent recorded are the full list; the messages are used when
+// there are none, as in a response that was built by hand.
 func collectToolCalls(response *models.RunResponse) []tools.ToolCall {
-	calls := make([]tools.ToolCall, 0)
+	calls := make([]tools.ToolCall, 0, len(response.ToolExecutions))
+	for _, te := range response.ToolExecutions {
+		if te == nil {
+			continue
+		}
+		args, _ := json.Marshal(te.ToolArgs)
+		calls = append(calls, tools.ToolCall{
+			ID:       te.ToolCallID,
+			Type:     "function",
+			Function: tools.FunctionCall{Name: te.ToolName, Arguments: string(args)},
+		})
+	}
+	if len(calls) > 0 {
+		return calls
+	}
 	for _, message := range response.Messages {
 		calls = append(calls, message.ToolCalls...)
 	}
