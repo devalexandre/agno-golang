@@ -398,10 +398,7 @@ func (c *Client) prepareTools(toolsCall []toolkit.Tool) ([]*genai.FunctionDeclar
 			}
 
 			// Extract required properties
-			var requiredProps []string
-			if requiredArr, ok := params["required"].([]string); ok {
-				requiredProps = requiredArr
-			}
+			requiredProps := toolkit.RequiredParams(params)
 
 			// Map all properties
 			for propName, propValue := range propsMap {
@@ -450,7 +447,7 @@ func (c *Client) prepareTools(toolsCall []toolkit.Tool) ([]*genai.FunctionDeclar
 			// Create the final function declaration
 			functionDeclarations = append(functionDeclarations, &genai.FunctionDeclaration{
 				Name:        methodName,
-				Description: tool.GetDescription(),
+				Description: toolkit.MethodDescription(tool, methodName),
 				Parameters:  schema,
 			})
 

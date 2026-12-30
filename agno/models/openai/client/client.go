@@ -491,7 +491,7 @@ func (c *Client) buildOpenAITools(toolkits []toolkit.Tool) ([]openai.ChatComplet
 				Type: "function",
 				Function: openai.FunctionDefinitionParam{
 					Name:        methodName,
-					Description: openai.String(tool.GetDescription()),
+					Description: openai.String(toolkit.MethodDescription(tool, methodName)),
 					Parameters:  openai.FunctionParameters(paramSchema),
 				},
 			}

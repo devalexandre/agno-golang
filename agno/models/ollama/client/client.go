@@ -393,10 +393,7 @@ func (c *Client) prepareTools(toolsCall []toolkit.Tool) ([]api.Tool, map[string]
 				continue
 			}
 
-			requiredFields := []string{}
-			if req, ok := params["required"].([]string); ok {
-				requiredFields = req
-			}
+			requiredFields := toolkit.RequiredParams(params)
 
 			// Build properties map for Ollama,
 			// in a fixed order: ToolPropertiesMap keeps insertion order, and a request
