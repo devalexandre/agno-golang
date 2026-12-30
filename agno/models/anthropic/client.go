@@ -138,13 +138,11 @@ func (c *Client) prepareTools(toolsCall []toolkit.Tool) ([]sdk.ToolUnionParam, m
 			if props, ok := params["properties"]; ok {
 				schema.Properties = props
 			}
-			if req, ok := params["required"].([]string); ok {
-				schema.Required = req
-			}
+			schema.Required = toolkit.RequiredParams(params)
 
 			def := sdk.ToolUnionParamOfTool(schema, methodName)
 			if def.OfTool != nil {
-				if desc := tool.GetDescriptionOfMethod(methodName); desc != "" {
+				if desc := toolkit.MethodDescription(tool, methodName); desc != "" {
 					def.OfTool.Description = sdk.String(desc)
 				}
 			}

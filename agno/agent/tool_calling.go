@@ -83,11 +83,9 @@ func (v *DefaultToolArgumentValidator) ValidateArguments(toolName, methodName st
 	schema := tool.GetParameterStruct(fullMethodName)
 
 	// Validar campos obrigatórios
-	if required, ok := schema["required"].([]string); ok {
-		for _, field := range required {
-			if _, exists := args[field]; !exists {
-				return fmt.Errorf("required argument '%s' is missing for %s.%s", field, toolName, methodName)
-			}
+	for _, field := range toolkit.RequiredParams(schema) {
+		if _, exists := args[field]; !exists {
+			return fmt.Errorf("required argument '%s' is missing for %s.%s", field, toolName, methodName)
 		}
 	}
 

@@ -248,7 +248,14 @@ func (m *MCPTool) GetDescription() string {
 	return fmt.Sprintf("MCP integration for %s", m.name)
 }
 
+// GetDescriptionOfMethod returns the description the server gave to the tool.
+// It is text from the server: review it before letting a model read it.
 func (m *MCPTool) GetDescriptionOfMethod(methodName string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if tool, ok := m.tools[methodName]; ok && tool.Description != "" {
+		return tool.Description
+	}
 	return fmt.Sprintf("MCP integration for %s", methodName)
 }
 
